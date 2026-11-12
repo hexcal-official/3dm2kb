@@ -8,3 +8,11 @@ wheels/
 
 # Virtual environments
 .venv
+
+.DS_Store
+.pytest_cache/
+.ruff_cache/
+# Company CAD files and extracted product information stay local.
+subjects/
+exports/
+.mcp.json

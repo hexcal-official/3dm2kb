@@ -1,17 +1,40 @@
 [project]
 name = "3dm2kb"
 version = "0.1.0"
-description = "Add your description here"
+description = "Evidence-backed Rhino 3DM reading and knowledge export for agents"
 readme = "README.md"
 authors = [
     { name = "xolarvill", email = "since1963@qq.com" }
 ]
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "mcp>=1.26,<2",
+    "rhino3dm>=8.17,<9",
+]
 
 [project.scripts]
-3dm2kb = "3dm2kb:main"
+3dm2kb = "threedm2kb:main"
 
 [build-system]
 requires = ["uv_build>=0.13.6,<0.14.0"]
 build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "threedm2kb"
+
+[tool.ruff]
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["sample: integration tests using private subjects (opt in with --sample)"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.4",
+]

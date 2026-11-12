@@ -1,0 +1,84 @@
+"""CLI and portable MCP client configuration."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from importlib.metadata import version
+from pathlib import Path
+
+from .knowledge import chunks, markdown
+from .model import WARNINGS, ModelStore
+
+
+def client_config(root: Path) -> dict:
+    return {"mcpServers": {"3dm2kb": {"command": sys.executable, "args": [
+        "-m", "threedm2kb", "--root", str(root.resolve()),
+    ]}}}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Read Rhino .3dm files for agents and knowledge bases.")
+    default_root = Path.cwd() / "subjects" if (Path.cwd() / "subjects").is_dir() else Path.cwd()
+    parser.add_argument("--root", type=Path, default=default_root, help="Model directory access boundary (default: ./subjects if present, else cwd)")
+    sub = parser.add_subparsers(dest="command")
+    sub.add_parser("serve", help="Start stdio MCP server (default command)")
+    sub.add_parser("config", help="Print MCP client JSON using absolute paths")
+    sub.add_parser("doctor", help="Check dependencies and discover local model files")
+    inspect = sub.add_parser("inspect", help="Read one file and print its summary as JSON")
+    inspect.add_argument("path")
+    export = sub.add_parser("export", help="Export all KB chunks to a new local file")
+    export.add_argument("path")
+    export.add_argument("--output", type=Path, required=True)
+    export.add_argument("--format", choices=["json", "jsonl", "markdown"], default="json")
+    export.add_argument("--query", default="")
+    export.add_argument("--layer-path")
+    export.add_argument("--visible-only", action="store_true")
+    export.add_argument("--placed-only", action="store_true")
+    args = parser.parse_args()
+    try:
+        if args.command in {None, "serve"}:
+            from .server import create_server
+            create_server(args.root).run(transport="stdio")
+            return
+        if args.command == "config":
+            store = ModelStore(args.root)  # Reject typos in the configured root immediately.
+            result = client_config(store.root)
+        elif args.command == "doctor":
+            store = ModelStore(args.root)
+            result = {"python": sys.version.split()[0], "mcp": version("mcp"),
+                      "rhino3dm": version("rhino3dm"), "root": str(store.root),
+                      "models": store.discover(), "transport": "stdio", "requires_rhino": False}
+        else:
+            store = ModelStore(args.root)
+            summary = store.open(args.path)
+            if args.command == "inspect":
+                result = summary
+            else:
+                output = args.output.expanduser().resolve()
+                # Never overwrite a CAD file or any existing user file.
+                if output.suffix.casefold() == ".3dm":
+                    raise ValueError("Knowledge exports cannot use a .3dm extension.")
+                output.parent.mkdir(parents=True, exist_ok=True)
+                items = chunks(store.get(summary["source"]["model_id"]), args.query,
+                               args.layer_path, not args.visible_only, not args.placed_only)
+                package = {"schema_version": "1.0", "source": summary["source"],
+                           "units": summary["units"], "warnings": WARNINGS, "items": items,
+                           "total": len(items), "next_offset": None,
+                           "filters": {"query": args.query, "layer_path": args.layer_path,
+                                       "include_hidden": not args.visible_only,
+                                       "include_definitions": not args.placed_only}}
+                if args.format == "json":
+                    content = json.dumps(package, ensure_ascii=False, indent=2, allow_nan=False)
+                elif args.format == "jsonl":
+                    content = "\n".join(json.dumps(i, ensure_ascii=False, allow_nan=False) for i in items)
+                else:
+                    content = "# 3DM knowledge export\n\n" + markdown(items)
+                with output.open("x", encoding="utf-8") as stream:
+                    stream.write(content + "\n")
+                result = {"output": str(output), "format": args.format, "chunk_count": len(items)}
+        print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
+    except (ValueError, OSError, RuntimeError) as exc:
+        print(f"3dm2kb: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None
