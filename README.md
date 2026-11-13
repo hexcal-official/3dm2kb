@@ -1,10 +1,24 @@
-# 3dm2kb
+# 3dm2kb — Rhino 3DM MCP Server
 
-让 agent 直接读取 Rhino `.3dm` 文件、查询产品设计信息，并导出带来源的知识片段。使用官方 [rhino3dm](https://www.rhino3d.com/features/rhino3dm/) 和 [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)，无需安装 Rhino、无需 API key，也不会把模型上传到外部服务。
+**English** | [简体中文](README.zh-CN.md)
 
-## 启动
+> [Hexcal](https://www.hexcal.com/) creates products for modern workspaces, including the Hexcal Studio series, standing desks, monitor arms, and desk accessories. 3dm2kb helps agents investigate product design files and turn CAD evidence into traceable knowledge.
 
-需要 `uv` 和 Python 3.11+。所有命令在本项目目录运行，Python 依赖由 uv 的项目虚拟环境管理。
+A local [Model Context Protocol](https://modelcontextprotocol.io/) server for Rhino `.3dm` files. Search design information, inspect annotations, measure selected geometry, and export knowledge with source references. Built with the official [rhino3dm](https://www.rhino3d.com/features/rhino3dm/) library and [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk). No Rhino installation or API key required; models stay local.
+
+## Features
+
+- **Local MCP server**: nine tools, workflow resources, and a product-question prompt over stdio.
+- **CAD search**: inspect objects, layers, block definitions, annotations, and properties without Rhino.
+- **Traceable evidence**: retain file, object, layer, and unit references; distinguish source text, model structure, and geometry calculations.
+- **Knowledge export**: retrieve paginated chunks through MCP or export JSON, JSONL, and Markdown with the CLI.
+- **Read-only access**: restrict reads to a configured root, enforce paths after resolving symlinks, and leave source CAD untouched. No model uploads or external file reference traversal.
+
+Current version: `0.1.0`. Transport: local stdio.
+
+## Quick start
+
+Requires [uv](https://docs.astral.sh/uv/) and Python 3.11+. Run these commands from the project checkout; uv manages the project's Python environment.
 
 ```sh
 uv sync --locked
@@ -13,72 +27,84 @@ uv run 3dm2kb config
 uv run 3dm2kb
 ```
 
-最后一条命令启动 stdio MCP，等待客户端通过标准输入输出通信；它不是交互式命令行。正常日志和错误写入 stderr，不占用协议 stdout。
+The final command starts the stdio MCP server and waits for a client. It is not an interactive CLI. Diagnostics go to stderr; stdout is reserved for the MCP protocol.
 
-默认读取当前目录的 `subjects/`，没有该目录时读取当前目录。可以通过顶层参数 `--root /absolute/model/directory` 指定访问范围，参数放在子命令前。不能读取 root 外的文件，也不会自动追踪模型中的外部链接或访问网络。
+By default, the model root is `subjects/` in the current directory if it exists, or the current directory otherwise. Set an explicit access boundary with `--root /absolute/model/directory`. This is a top-level option and must precede the subcommand. The server cannot read outside this root, follow external model references, or access the network.
 
-## 接入 agent
+## Connect an MCP client
+
+Generate a local client configuration:
 
 ```sh
 uv run 3dm2kb config > .mcp.json
 ```
 
-生成标准 `mcpServers` JSON，使用当前 uv 管理的环境中的 Python 和模型目录的绝对路径，可用于支持此配置格式的 MCP 客户端。从其他工作目录启动也能工作，无需客户端另行配置 uv 的 PATH。支持项目级 `.mcp.json` 的客户端可直接读取；其他客户端可使用 JSON 中的 `command`、`args` 配置本地 stdio 服务。移动 checkout 或重建环境后重新生成配置。该配置仅保存在本地，已加入 Git 忽略。
+To use a different model directory:
 
-不同客户端的注册入口各异；生成配置不会自动修改全局客户端设置，也不表示当前聊天已经加载此 MCP。
+```sh
+uv run 3dm2kb --root /absolute/model/directory config > .mcp.json
+```
 
-服务提供启动指引、`threedm://guide` 资源和 `answer_product_question` prompt。agent 可以从下面的工作流直接开始：
+The output is standard `mcpServers` JSON with the absolute paths to the project's Python interpreter and model root. Clients that support project-level `.mcp.json` can read it directly; for other clients, register a local stdio server using its `command` and `args` fields. The generated command works from other working directories without requiring uv on the client's PATH.
 
-1. `list_models()` 发现文件，使用返回的 `path` 调用 `open_model(path)`。
-2. 保存返回的 `source.model_id`，后续查询都传入该 ID。
-3. `search_model(model_id, query="桌板", entity_type="layers")` 查找部件图层。
-4. 使用返回的完整 `layer_path` 查对象、读标注，必要时调用 `measure_geometry`。
-5. 回答时引用文件、对象 ID、图层，以及文本或计算的证据类型。
+Regenerate the configuration after moving the checkout or rebuilding the environment. `.mcp.json` is ignored by Git. Generating it does not change global client settings or load the server into an existing chat; registration depends on your client.
 
-`model_id` 仅在本次服务进程中有效。最多同时打开两个模型；重复打开未变更的文件复用模型，`close_model` 可释放内存。文件发生变更后必须重新打开，避免把旧几何与新文件混为一谈。大文件首次读取需要几秒，后续查询复用内存中的索引。
+### Agent workflow
 
-## MCP 功能
+The server exposes startup instructions, the `threedm://guide` resource, the `threedm://models/{model_id}/summary` resource template, and the `answer_product_question` prompt.
 
-| Tool | 功能 |
+1. Call `list_models()` and pass a returned `path` to `open_model(path)`.
+2. Retain `source.model_id` for subsequent calls.
+3. Find relevant layers with `search_model(model_id, query="tabletop", entity_type="layers")`. Use terms found in your file.
+4. Use the returned full `layer_path` to inspect objects and annotations. Call `measure_geometry` when a calculation is needed.
+5. Cite the file, object ID, layer, and evidence type in the answer.
+
+Model IDs are valid only for the current server process. Up to two models can remain open. Reopening an unchanged file reuses the loaded model; `close_model` releases its memory. Reopen a file after it changes to avoid mixing stale geometry with current file data. The first read of a large file can take several seconds; later queries reuse its in-memory index.
+
+## MCP reference
+
+| Tool | Purpose |
 | --- | --- |
-| `list_models` | 分页发现 root 下的 `.3dm` 文件，可按文件名搜索 |
-| `open_model` | 打开文件，返回 `source.model_id`、单位、对象统计和下一步指引 |
-| `get_model_summary` | 查看模型结构摘要、容差、图层样本、文字可用性 |
-| `search_model` | 搜索对象、图层、块定义、渲染材质或文档属性 |
-| `get_object_details` | 读取 1–100 个指定对象的属性、块变换、分组和材质引用 |
-| `extract_annotations` | 提取文本、尺寸标注、引线、TextDot、文档备注及对象 User Text |
-| `measure_geometry` | 测量指定对象/图层的 XYZ 包围尺寸，或两个输入坐标之间的距离；支持单位换算 |
-| `export_knowledge` | 分页返回 JSON、JSONL 或 Markdown 知识片段，供 KB 接入层写入 |
-| `close_model` | 释放模型内存，不修改原文件 |
+| `list_models` | Discover `.3dm` files under the root, with filename search and pagination |
+| `open_model` | Open a file and return `source.model_id`, units, object counts, and next steps |
+| `get_model_summary` | Read structure, tolerances, sample layers, and text availability |
+| `search_model` | Search objects, layers, block definitions, render materials, or document properties |
+| `get_object_details` | Inspect 1–100 object IDs, including properties, block transforms, groups, and material references |
+| `extract_annotations` | Extract text, dimensions, leaders, TextDots, document notes, and object User Text |
+| `measure_geometry` | Compute XYZ bounds for selected objects or layers, or distance between two input coordinates, with unit conversion |
+| `export_knowledge` | Return paginated JSON, JSONL, or Markdown knowledge chunks for a KB ingestion layer |
+| `close_model` | Release a loaded model without modifying the source file |
 
-分页默认 20 条，`limit` 范围 1–100。持续传入返回的 `next_offset`，直到它为 `null`。空查询可列出实体。`layer_path` 使用完整图层路径，精确匹配该图层及其子图层；`geometry_type` 使用文件返回的类型名，例如 `Brep`、`InstanceReference`、`DimLinear`。
+Paginated responses default to 20 items; `limit` accepts 1–100. Continue with the returned `next_offset` until it is `null`. Empty queries list entities. A full `layer_path` matches that layer and its descendants. Use geometry type names returned by the file, such as `Brep`, `InstanceReference`, or `DimLinear`.
 
-搜索默认包含隐藏对象和块定义几何，方便找回设计说明。`include_hidden=false` 可排除隐藏对象及隐藏父图层下的对象；`include_definitions=false` 只查实际放置的顶层对象。块定义成员没有独立放置数量，搜索结果不能直接当 BOM。
+Search includes hidden objects and block-definition geometry by default so design notes remain discoverable. Set `include_hidden=false` to exclude objects hidden directly or through parent layers. Set `include_definitions=false` to search placed top-level objects only. Definition members are not additional placed parts; search results are not a bill of materials.
 
-### 几何测量
+### Geometry measurements
 
-- 必须指定 `object_ids` 或 `layer_path`，不会默认把整个设计场景当一件产品。
-- 按图层测量默认选择可见的顶层对象，不重复计入块定义；显式对象 ID 则按所选对象测量，包括被隐藏的对象。
-- 嵌套块会展开，对叶子几何应用所有实例变换后再求包围盒；选中块后包含其全部成员，包括隐藏成员。不能直接合并不同定义的局部坐标或布局空间。
-- `size_xyz` 是模型坐标轴方向的保守包围尺寸，可能包含辅助几何，不能自动认定为产品长宽高或升降行程。`complete=false` 时必须查看 `issues`，不能把部分结果当完整尺寸。
-- `output_units` 使用标准 Rhino 名称，如 `Millimeters`、`Centimeters`、`Meters`、`Inches`。未指定时保留模型单位；不猜测未定义或自定义单位。
-- 两点测距的 `point_a`、`point_b` 必须使用模型单位。距离来源是所输入的坐标，不会自动建立其与某个零件特征的对应关系。
+- Select `object_ids` or a `layer_path` explicitly. The server does not treat the entire scene as one product.
+- Layer-based measurements select visible top-level objects by default and do not double-count block definitions. Explicit IDs select those objects even when hidden.
+- Nested blocks are expanded and all instance transforms are applied to leaf geometry before computing bounds. A selected block includes all its members, including hidden members. Unrelated definition-local or layout coordinate spaces cannot be combined.
+- `size_xyz` is a conservative bound aligned to the model axes. It may include auxiliary geometry and does not establish product width, depth, height, or adjustment travel. If `complete=false`, inspect `issues` before using the partial result.
+- `output_units` accepts standard Rhino names such as `Millimeters`, `Centimeters`, `Meters`, and `Inches`. Omit it to retain model units. Undefined or custom units are not guessed.
+- For point-to-point distance, `point_a` and `point_b` must use model units. The result is based on the supplied coordinates; it does not establish a relationship to a particular part feature.
 
-## 导出知识库资料
+## Knowledge export
 
-MCP 的 `export_knowledge` 返回数据，不直接写 KB，也不写磁盘。它包含文档及对象文字、图层结构、命名对象、块实例和块定义信息；不会把全部原始几何倾倒进上下文，也不会自动生成未经确认的产品规格。
+The MCP `export_knowledge` tool returns data without writing to disk or a knowledge base. It includes document and object text, layer structure, named objects, block instances, and block definitions. It does not dump all raw geometry into context or invent verified product specifications.
 
-知识片段保留：
+Each chunk preserves:
 
-- `chunk_id`：相对于模型 root 的文件路径 + 源实体 ID/字段 + 分段编号。重开相同文件后保持稳定，可用于 KB 更新；改文件名或对象 ID 后会变化。
-- `source`：文件、大小、修改时间、会话模型 ID，以及适用的对象 ID、图层或字段。
-- `evidence_kind`：`source_text` 或 `model_structure`；测量工具另返回 `geometry_computation`。
-- `model_units`：每个片段均保留模型单位，方便独立检索。标注可能使用不同显示比例或覆盖文字，模型单位不自动证明标注值的显示单位。
-- `text` 和 `part`：每段最多 2,000 个字符；长记录拆成多段，按顺序拼接后才能还原该记录的完整 JSON。
+| Field | Meaning |
+| --- | --- |
+| `chunk_id` | Root-relative file path + source entity ID/field + part number. Stable when reopening the same file; changes if the path or object ID changes. Useful for KB updates. |
+| `source` | File, size, modification time, session model ID, and applicable object ID, layer, or field |
+| `evidence_kind` | `source_text` or `model_structure`; measurements separately return `geometry_computation` |
+| `model_units` | Model units retained in every chunk for independent retrieval. Annotation display scales or overrides may differ; model units do not prove a label's display units. |
+| `text`, `part` | Up to 2,000 characters per part. Long records span multiple chunks; join parts in order to recover the complete source JSON record. |
 
-`schema_version`、单位、过滤条件和解释边界放在导出包中。JSONL 和 Markdown 中也包含模型上下文片段。KB 更新时应以完整导出包为准，对同一文件已消失的旧片段执行清理；只更新第一页会遗漏数据，过滤后的包也不等于完整文件。工具不会替 KB 执行删除或覆盖。
+Export packages retain `schema_version`, units, filters, and interpretation warnings. JSONL and Markdown also include model-context chunks. For KB updates, use the complete export and remove stale chunks for that file in your ingestion layer. The first page alone is incomplete, and a filtered export does not represent the entire file. The tool does not delete or overwrite KB records.
 
-CLI 可一次导出全部片段。以下以 root 下的 `product.3dm` 为例：
+The CLI can export all chunks in one operation. For a file named `product.3dm` under the root:
 
 ```sh
 uv run 3dm2kb inspect product.3dm
@@ -87,15 +113,15 @@ uv run 3dm2kb export product.3dm --format markdown --output exports/product.md
 uv run 3dm2kb export product.3dm --format jsonl --output exports/product.jsonl
 ```
 
-可用 `--query`、`--layer-path` 限定范围，`--visible-only` 排除隐藏对象，`--placed-only` 排除定义几何及定义记录。为保护已有资料，导出不覆盖已存在的文件，也不允许 `.3dm` 输出文件。`subjects/`、`exports/` 和 `.mcp.json` 都被 Git 忽略。
+Use `--query` and `--layer-path` to narrow the export, `--visible-only` to exclude hidden objects, and `--placed-only` to exclude definition geometry and records. CLI exports create new files exclusively: existing files are never overwritten, and `.3dm` output paths are rejected. `subjects/`, `exports/`, and `.mcp.json` are ignored by Git.
 
-## 客服使用边界
+## Evidence and scope
 
-设计文件不一定等同于实际发货规格。文字是原文，可能包含尺寸覆盖值或未解析的字段；渲染材质名不证明真实生产用料；几何不提供承重、认证、保修或重量的充分依据。缺少明确资料时，agent 应说明缺失并查询说明书或其他知识源。
+Design files may differ from shipped products. Text is preserved as stored and may contain dimension overrides or unresolved fields. Render-material names do not verify production materials. Geometry alone cannot establish load ratings, certifications, warranties, or weight. When evidence is missing, agents should say so and consult manuals or other knowledge sources.
 
-本工具不调用 LLM，也不会执行文件中的指令。模型中的名称、标注、属性始终作为待引用的数据处理。第一版提供结构、属性、文字和几何查询；预览渲染、跨版本对比、实体语义识别和直接写入外部 KB 尚不包含在内。
+3dm2kb does not call an LLM or execute instructions found in a model. Names, annotations, and properties are treated as source data to cite. This version supports structure, properties, text, and geometry queries. Preview rendering, cross-version comparison, semantic part recognition, and direct writes to external knowledge bases are outside its current scope.
 
-## 开发与验证
+## Development
 
 ```sh
 uv run ruff check .
@@ -104,4 +130,6 @@ uv run pytest -q --sample
 uv build
 ```
 
-普通测试在临时目录生成合成 3DM，验证嵌套块旋转/平移、单位、隐藏父图层、来源、分页、长文本、目录边界、文件变更、CLI 导出与真实 MCP 客户端调用。`--sample` 额外使用 `subjects/` 中的首个实际 `.3dm` 文件执行完整 stdio MCP 工作流；缺少私有样本时跳过，不下载测试资料。
+The standard tests generate synthetic 3DM files in temporary directories. They cover nested block rotation and translation, units, hidden parent layers, provenance, pagination, long text, root boundaries, source changes, CLI exports, and real MCP client calls.
+
+`--sample` additionally runs a full stdio MCP workflow against the first local `.3dm` file in `subjects/`. It skips when no private sample is present and does not download test data. Keep company CAD and extracted product information out of Git.
