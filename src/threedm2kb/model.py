@@ -349,6 +349,24 @@ class Model:
                           "Bounds can include construction geometry. Axes are XYZ, not semantic width/depth/height."]}
 
 
+    def bounds(self, object_id: str) -> dict:
+        """World bounds of one placed object, expanding nested blocks."""
+        self.validate_ids([object_id])
+        issues: list[dict] = []
+        low, high, measured = [math.inf] * 3, [-math.inf] * 3, 0
+        for lo, hi in self._bounds(object_id, rhino.Transform.Identity(), (), issues):
+            low = [min(a, b) for a, b in zip(low, lo, strict=True)]
+            high = [max(a, b) for a, b in zip(high, hi, strict=True)]
+            measured += 1
+        if not measured:
+            raise ValueError(f"Object {object_id} has no measurable geometry; "
+                             "annotations cannot establish geometry bounds.")
+        return {"object_id": object_id, "min": low, "max": high,
+                "size": [b - a for a, b in zip(low, high, strict=True)],
+                "measured_leaf_count": measured, "complete": not issues,
+                "issues": issues[:5], "coordinate_space": "model_world"}
+
+
 class ModelStore:
     """At most two native models resident; paths are restricted to an explicit root."""
 

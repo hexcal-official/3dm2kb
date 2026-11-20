@@ -8,9 +8,11 @@ from mcp.types import ToolAnnotations
 
 from .knowledge import export
 from .model import ModelStore
+from .products import products
 
 GUIDE = """3dm2kb reads local Rhino .3dm design files without Rhino or a cloud service.
 Start with list_models, open_model(path), then use source.model_id on subsequent calls.
+list_products groups placed objects into layer-root assemblies and gives each a product name.
 Use search_model to find exact layer paths and object IDs. Empty queries list entities.
 All list/extraction/export tools are paginated: continue with next_offset until null.
 Search includes hidden and block-definition objects by default so design notes remain discoverable.
@@ -51,6 +53,12 @@ def create_server(root: Path) -> FastMCP:
     def get_model_summary(model_id: str) -> dict[str, Any]:
         """Return units, counts, text availability, sample layers and next steps; not product specifications."""
         return store.get(model_id).summary()
+
+    @server.tool(annotations=read)
+    def list_products(model_id: str, include_hidden: bool = True, offset: int = 0,
+                      limit: int = 20) -> dict[str, Any]:
+        """Group placed objects by their layer-path root into product assemblies, with envelope bounds, block counts and text counts. A group is the file author's organisation unit, not a certified product structure or BOM. Paginated."""
+        return products(store.get(model_id), include_hidden, offset, limit)
 
     @server.tool(annotations=read)
     def search_model(model_id: str, query: str = "",

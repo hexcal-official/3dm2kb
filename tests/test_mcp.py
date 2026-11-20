@@ -17,7 +17,8 @@ async def exercise(root, path):
         assert "next_offset" in init.instructions
         tools = await session.list_tools()
         assert {t.name for t in tools.tools} == {
-            "list_models", "open_model", "get_model_summary", "search_model", "get_object_details",
+            "list_models", "open_model", "get_model_summary", "list_products", "search_model",
+            "get_object_details",
             "extract_annotations", "measure_geometry", "export_knowledge", "close_model"}
 
         async def call(name, **args):
