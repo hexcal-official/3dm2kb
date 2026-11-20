@@ -19,7 +19,7 @@ VIEWS = {
     "iso": (33.0, 23.0),
     "front": (270.0, 0.0),
     "side": (0.0, 0.0),
-    "plan": (270.0, 89.0),
+    "plan": (270.0, 90.0),
 }
 
 PALETTE = [(96, 118, 145), (198, 121, 74), (72, 148, 138), (134, 110, 166),
@@ -47,7 +47,12 @@ def camera(view: str, azimuth: float | None, elevation: float | None) -> dict:
     az = math.radians(default_az if azimuth is None else azimuth)
     el = math.radians(default_el if elevation is None else elevation)
     direction = _unit((math.cos(el) * math.cos(az), math.cos(el) * math.sin(az), math.sin(el)))
-    right = _unit(_cross((0.0, 0.0, 1.0), direction))
+    # A straight-down (or straight-up) camera has no cross product with the world
+    # Z axis; pick the page axes explicitly so a plan view is exactly vertical.
+    if abs(abs(direction[2]) - 1.0) <= 1e-9:
+        right = (1.0, 0.0, 0.0) if direction[2] > 0 else (-1.0, 0.0, 0.0)
+    else:
+        right = _unit(_cross((0.0, 0.0, 1.0), direction))
     up = _cross(direction, right)
     return {"view": view, "azimuth_degrees": math.degrees(az) % 360,
             "elevation_degrees": math.degrees(el), "direction": direction,

@@ -38,8 +38,9 @@ def test_view_and_camera_validation(cad):
         render_png(model, layer_path="产品", view="top", out_dir=store.export_dir())
     order = camera("side", None, None)
     assert order["azimuth_degrees"] == 0.0
-    with pytest.raises(ValueError, match="zero-length"):
-        camera("iso", 0.0, 90.0)  # Straight above: no stable screen-right axis.
+    straight_down = camera("iso", 0.0, 90.0)
+    assert tuple(round(v, 6) for v in straight_down["direction"]) == (0.0, 0.0, 1.0)
+    assert tuple(round(v, 6) for v in straight_down["right"]) == (1.0, 0.0, 0.0)
 
 
 def test_clip_and_hide_must_keep_some_geometry(cad):
@@ -63,3 +64,10 @@ def test_export_dir_stays_inside_the_root(cad):
             store.export_dir(bad)
     with pytest.raises(ValueError, match="directory"):
         store.export_dir("exports.3dm")
+
+
+def test_plan_view_is_exactly_vertical():
+    order = camera("plan", None, None)
+    assert tuple(round(v, 6) for v in order["direction"]) == (0.0, 0.0, 1.0)
+    assert tuple(round(v, 6) for v in order["right"]) == (1.0, 0.0, 0.0)
+    assert tuple(round(v, 6) for v in order["up"]) == (0.0, 1.0, 0.0)
