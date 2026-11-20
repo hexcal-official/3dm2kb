@@ -12,6 +12,7 @@ from .mesh import write_mesh
 from .model import ModelStore
 from .products import facts, products
 from .render import render_png
+from .sheet import SHEET_VIEWS, write_sheet
 
 GUIDE = """3dm2kb reads local Rhino .3dm design files without Rhino or a cloud service.
 Start with list_models, open_model(path), then use source.model_id on subsequent calls.
@@ -20,6 +21,7 @@ spec_facts turns one product selection into citable facts, each with method and 
 render_view writes a new PNG of one product selection; colors are illustrative, not materials.
 export_mesh writes a new STL (Z-up, model units) or GLB (Y-up) of one selection.
 export_drawing writes a new SVG line drawing with hidden lines removed, plus overall dimensions.
+export_sheet puts front, side and plan on one sheet with a frame and a title block.
 Use search_model to find exact layer paths and object IDs. Empty queries list entities.
 All list/extraction/export tools are paginated: continue with next_offset until null.
 Search includes hidden and block-definition objects by default so design notes remain discoverable.
@@ -128,8 +130,11 @@ def create_server(root: Path) -> FastMCP:
                        clip_max: list[float] | None = None,
                        curve_samples: int = 8, uv_steps: int = 4,
                        mode: Literal["outline", "edges"] = "outline",
-                       min_object_mm: float = 20.0) -> dict[str, Any]:
-        """Write one selection as a NEW SVG line drawing under out_dir: front, side, plan or iso, with overall selection dimensions in model units. mode="outline" (the default) traces the outline of what is visible, which is what a customer can read; mode="edges" projects every model edge, which is detailed and noisy. Exactly one selector, as in spec_facts. clip_min/clip_max cut an axis-aligned box in model units, the way to drop stray geometry such as unrouted cables. Parts smaller than min_object_mm are left out of outline drawings. Dimensions bound this selection only and are not a verification of them."""
+                       min_object_mm: float = 20.0,
+                       hide_objects: list[str] | None = None,
+                       relief_px: float = 3.0, min_chain_px: float = 9.0,
+                       supersample: int = 2, show_hidden: bool = True) -> dict[str, Any]:
+        """Write one selection as a NEW SVG line drawing under out_dir: front, side, plan or iso, with overall selection dimensions in model units. mode="outline" (the default) traces the outline of what is visible, which is what a customer can read; mode="edges" projects every model edge, which is detailed and noisy. Exactly one selector, as in spec_facts. clip_min/clip_max cut an axis-aligned box in model units, the way to drop stray geometry such as unrouted cables. Parts smaller than min_object_mm are left out of outline drawings; hide_objects removes named parts such as accessories. relief_px sets how deep a bump must be to count as a line and min_chain_px how long a contour must be, which is how a busy end of an assembly is kept from turning into a scribble. supersample traces the outline at 2-3x the output resolution for curves. Dimensions bound this selection only and are not a verification of them."""
         if (clip_min is None) != (clip_max is None):
             raise ValueError("clip_min and clip_max must be supplied together.")
         clip = None if clip_min is None else {"min": clip_min, "max": clip_max}
@@ -138,11 +143,40 @@ def create_server(root: Path) -> FastMCP:
                                product=product, width=width, height=height,
                                min_angle=min_angle, curve_samples=curve_samples,
                                uv_steps=uv_steps, out_dir=store.export_dir(out_dir), clip=clip,
-                               mode=mode, min_object_mm=min_object_mm)
+                               mode=mode, min_object_mm=min_object_mm, hide_objects=hide_objects,
+                               relief_px=relief_px, min_chain_px=min_chain_px,
+                               supersample=supersample, show_hidden=show_hidden)
         result["source"] = model.source(drawing=Path(result["output"]).name)
         result["next_steps"] = ["review the drawing before sending it to a customer",
                                 "clip a stray part (cables, packaging) and redraw if it intrudes",
                                 "quote the facts from spec_facts, not the drawn dimensions alone"]
+        return result
+
+    @server.tool(annotations=write)
+    def export_sheet(model_id: str, product: str | None = None, layer_path: str | None = None,
+                     object_ids: list[str] | None = None, out_dir: str = "exports",
+                     width: int = 2400, height: int = 1700,
+                     views: list[str] | None = None,
+                     clip_min: list[float] | None = None,
+                     clip_max: list[float] | None = None,
+                     hide_objects: list[str] | None = None,
+                     min_object_mm: float = 20.0,
+                     mode: Literal["outline", "edges"] = "outline") -> dict[str, Any]:
+        """Write ONE multi-view drawing sheet (front, side and plan on a single sheet with a frame, a title block and a first-angle projection symbol) as a NEW SVG under out_dir. Use this when the answer has to look like a drawing a customer or a workshop can read, rather than one isolated view. Every view is drawn at the same scale. Exactly one selector, as in spec_facts. Hidden structure is drawn dashed in the plan view only, where it carries information. clip_min/clip_max cut an axis-aligned box in model units."""
+        if (clip_min is None) != (clip_max is None):
+            raise ValueError("clip_min and clip_max must be supplied together.")
+        clip = None if clip_min is None else {"min": clip_min, "max": clip_max}
+        model = store.get(model_id)
+        chosen = tuple(views) if views else SHEET_VIEWS
+        result = write_sheet(model, object_ids=object_ids, layer_path=layer_path,
+                             product=product, views=chosen, width=width, height=height,
+                             out_dir=store.export_dir(out_dir), clip=clip,
+                             hide_objects=hide_objects, mode=mode,
+                             min_object_mm=min_object_mm)
+        result["source"] = model.source(sheet=Path(result["output"]).name)
+        result["next_steps"] = ["review the sheet before sending it to a customer",
+                                "quote the facts from spec_facts, not the drawn dimensions alone",
+                                "export_drawing gives one view when the sheet is more than needed"]
         return result
 
     @server.tool(annotations=read)

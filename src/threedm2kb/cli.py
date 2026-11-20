@@ -13,6 +13,7 @@ from .knowledge import chunks, markdown
 from .mesh import FORMATS, write_mesh
 from .model import WARNINGS, ModelStore
 from .render import VIEWS, render_png
+from .sheet import SHEET_VIEWS, write_sheet
 
 
 def client_config(root: Path) -> dict:
@@ -66,10 +67,29 @@ def main() -> None:
     drawing.add_argument("--height", type=int, default=1200)
     drawing.add_argument("--min-angle", type=float, default=20.0)
     drawing.add_argument("--mode", choices=("outline", "edges"), default="outline")
+    drawing.add_argument("--hide-object", action="append", metavar="ID",
+                         help="Object id (or its 8-character prefix) to leave out of the drawing")
+    drawing.add_argument("--relief-px", type=float, default=3.0)
+    drawing.add_argument("--min-chain-px", type=float, default=9.0)
+    drawing.add_argument("--supersample", type=int, default=2)
     drawing.add_argument("--min-object-mm", type=float, default=20.0)
     drawing.add_argument("--out-dir", default="exports/drawings")
     drawing.add_argument("--clip-min", type=float, nargs=3)
     drawing.add_argument("--clip-max", type=float, nargs=3)
+    sheet = sub.add_parser("sheet", help="Export one product or layer as a multi-view SVG sheet")
+    sheet.add_argument("path")
+    sheet.add_argument("--product")
+    sheet.add_argument("--layer-path")
+    sheet.add_argument("--width", type=int, default=2400)
+    sheet.add_argument("--height", type=int, default=1700)
+    sheet.add_argument("--views", nargs="+", choices=("front", "side", "plan"))
+    sheet.add_argument("--mode", choices=("outline", "edges"), default="outline")
+    sheet.add_argument("--hide-object", action="append", metavar="ID",
+                       help="Object id (or its 8-character prefix) to leave out of the sheet")
+    sheet.add_argument("--min-object-mm", type=float, default=20.0)
+    sheet.add_argument("--out-dir", default="exports/drawings")
+    sheet.add_argument("--clip-min", type=float, nargs=3)
+    sheet.add_argument("--clip-max", type=float, nargs=3)
     args = parser.parse_args()
     try:
         if args.command in {None, "serve"}:
@@ -99,6 +119,18 @@ def main() -> None:
                                     view=args.view, width=args.width, height=args.height,
                                     azimuth=args.azimuth, elevation=args.elevation,
                                     out_dir=store.export_dir(args.out_dir), clip=clip)
+            elif args.command == "sheet":
+                if (args.clip_min is None) != (args.clip_max is None):
+                    raise ValueError("--clip-min and --clip-max must be supplied together.")
+                clip = None if args.clip_min is None else {"min": args.clip_min,
+                                                          "max": args.clip_max}
+                result = write_sheet(store.get(summary["source"]["model_id"]),
+                                     product=args.product, layer_path=args.layer_path,
+                                     views=tuple(args.views) if args.views else SHEET_VIEWS,
+                                     width=args.width, height=args.height,
+                                     out_dir=store.export_dir(args.out_dir), clip=clip,
+                                     hide_objects=args.hide_object, mode=args.mode,
+                                     min_object_mm=args.min_object_mm)
             elif args.command == "drawing":
                 if (args.clip_min is None) != (args.clip_max is None):
                     raise ValueError("--clip-min and --clip-max must be supplied together.")
@@ -109,6 +141,10 @@ def main() -> None:
                                        view=args.view, width=args.width, height=args.height,
                                        min_angle=args.min_angle, mode=args.mode,
                                        min_object_mm=args.min_object_mm,
+                                       hide_objects=args.hide_object,
+                                       relief_px=args.relief_px,
+                                       min_chain_px=args.min_chain_px,
+                                       supersample=args.supersample,
                                        out_dir=store.export_dir(args.out_dir), clip=clip)
             elif args.command == "mesh":
                 result = write_mesh(store.get(summary["source"]["model_id"]),

@@ -21,7 +21,7 @@ async def exercise(root, path):
             "spec_facts", "search_model",
             "get_object_details",
             "extract_annotations", "measure_geometry", "render_view", "export_mesh",
-            "export_drawing", "export_knowledge", "close_model"}
+            "export_drawing", "export_sheet", "export_knowledge", "close_model"}
 
         async def call(name, **args):
             result = await session.call_tool(name, args)
