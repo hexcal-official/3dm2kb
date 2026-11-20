@@ -35,3 +35,14 @@ def test_hidden_objects_are_skipped_by_default(cad):
     assert visible["triangle_count"] == 0
     both = triangles(model, layer_path="隐藏", include_hidden=True)
     assert both["triangle_count"] == 0
+
+
+def test_instance_triangles_land_where_the_instance_is_placed(cad):
+    model = _open(cad)
+    mesh = triangles(model, object_ids=[cad["placed_id"]])
+    assert mesh["triangle_count"] > 0
+    bounds = model.bounds(cad["placed_id"])
+    for low, value in zip(bounds["min"], mesh["bbox"]["min"], strict=True):
+        assert abs(value - low) <= 3.5, (value, low)
+    for high, value in zip(bounds["max"], mesh["bbox"]["max"], strict=True):
+        assert abs(value - high) <= 3.5, (value, high)

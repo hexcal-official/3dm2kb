@@ -105,9 +105,10 @@ class _Sink:
         self.dropped_clip = 0
         self.dropped_degenerate = 0
 
-    def set_clip(self, box: Any, margin: float) -> None:
-        self.clip = (box.Min.X - margin, box.Min.Y - margin, box.Min.Z - margin,
-                     box.Max.X + margin, box.Max.Y + margin, box.Max.Z + margin)
+    def set_clip(self, low: tuple[float, float, float],
+                 high: tuple[float, float, float], margin: float) -> None:
+        self.clip = (low[0] - margin, low[1] - margin, low[2] - margin,
+                     high[0] + margin, high[1] + margin, high[2] + margin)
 
     def add(self, a, b, c) -> None:
         if self.clip:
@@ -242,9 +243,11 @@ def triangles(model: Model, *, object_ids: list[str] | None = None, layer_path: 
             issues.append({"object_id": oid, "reason": "missing object"})
             continue
         try:
-            box = obj.Geometry.GetBoundingBox()
-            sink.set_clip(box, margin)
-        except Exception:  # noqa: BLE001 - a bad box must not abort the whole selection
+            # Clip to the same world bounds the tools report: a definition's own
+            # box is in local coordinates, so it would cut the placed members.
+            bounds = model.bounds(oid)
+            sink.set_clip(tuple(bounds["min"]), tuple(bounds["max"]), margin)
+        except (ValueError, TypeError):
             sink.clip = None
         start = len(sink.xyz) // 9
         walk(oid, IDENTITY, ())
