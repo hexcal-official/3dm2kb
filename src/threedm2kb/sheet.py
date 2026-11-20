@@ -138,14 +138,11 @@ def write_sheet(model, *, object_ids: list[str] | None = None, layer_path: str |
     block_h = 320
     key_dims = []
     front = drawn.get("front", {})
-    if front.get("detail_dimensions"):
-        digits = front["detail_dimensions"]
-        if len(digits) >= 1:
-            key_dims.append(f"脚跨 {digits[0]}")
-        if len(digits) >= 2:
-            key_dims.append(f"板厚 {digits[1]}")
-    if front.get("clearance_from_lowest"):
-        key_dims.append(f"净空 {front['clearance_from_lowest']}")
+    derived = front.get("derived_dimensions") or {}
+    if derived.get("footprint_span") is not None:
+        key_dims.append(f"脚跨 {derived['footprint_span']}")
+    if derived.get("largest_flat_panel_thickness") is not None:
+        key_dims.append(f"最大平板厚 {derived['largest_flat_panel_thickness']}")
     rows = [
         ("产品", label),
         ("视图", "/".join(LABELS[view] for view in chosen)),
@@ -157,7 +154,7 @@ def write_sheet(model, *, object_ids: list[str] | None = None, layer_path: str |
     if key_dims:
         split = [f"脚跨 {key_dims[0].split()[-1]}"] if key_dims[0].startswith("脚跨") else []
         rest = [item for item in key_dims if not item.startswith("脚跨")]
-        rows.insert(4, ("关键尺寸", [*split, " · ".join(rest)] if split else " · ".join(rest)))
+        rows.insert(4, ("几何派生", [*split, " · ".join(rest)] if split else " · ".join(rest)))
     block = [f'<rect x="{block_x}" y="{block_y}" width="{block_w}" height="{block_h}" '
              f'fill="none" stroke="#1f2933" stroke-width="1.6"/>',
              f'<line x1="{block_x + 150}" y1="{block_y}" x2="{block_x + 150}" '
@@ -221,6 +218,7 @@ viewBox="0 0 {width} {height}">
                                                    if view in hidden_views], "units": drawn[chosen[0]]["units"],
             "triangle_count": drawn[chosen[0]]["triangle_count"],
             "hidden_chain_count": sum(drawn[view]["hidden_chain_count"] for view in chosen),
+            "derived_dimensions": drawn.get("front", {}).get("derived_dimensions", {}),
             "caveats": [*drawn[chosen[0]]["caveats"]],
             "note": "Sheet geometry describes this design file; it is not a released "
                     "specification, and the views share one pose of the model."}

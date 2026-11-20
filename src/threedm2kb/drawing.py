@@ -605,7 +605,7 @@ def write_drawing(model, *, view: str = "front", object_ids: list[str] | None = 
     label = product or layer_path or "selection"
     units = mesh["units"]
     dimensions = []
-    detail_texts = []
+    derived = {}
     measured = None
     if view in {"front", "side", "plan"}:
         try:
@@ -634,10 +634,14 @@ def write_drawing(model, *, view: str = "front", object_ids: list[str] | None = 
                 xa, y = to_px(base[1], v.min())
                 xb, _ = to_px(base[2], v.min())
                 dimensions.append((xa, y + extra, xb, y + extra, f"{base[0]:.1f}", extra))
-                detail_texts.append(f"{base[0]:.1f}")
+                derived["footprint_span"] = round(base[0], 1)
             under = detail_parts["panel"]
             if under is not None:
-                detail_texts.append(f"{under[0]:.1f}")
+                derived["largest_flat_panel_thickness"] = round(under[0], 1)
+                # Named with its datum: the lowest placed geometry, which is not
+                # necessarily the floor and not necessarily what a customer means.
+                derived["clearance_above_lowest_geometry"] = round(
+                    under[1] - float(v.min()), 1)
 
     dim_svg = []
     for x0, y0, x1, y1, text, offset in dimensions:
@@ -717,10 +721,7 @@ viewBox="0 0 {width} {height}">
             "visible_segments": line_count, "chain_count": chain_count,
             "hidden_chain_count": hidden_count, "units": units,
             "bbox": mesh["bbox"], "dimensions": [d[4] for d in dimensions],
-            "detail_dimensions": detail_texts,
-            "clearance_from_lowest": (None if detail_parts is None
-                                      or detail_parts["panel"] is None else
-                                      round(detail_parts["panel"][1] - float(v.min()), 1)),
+            "derived_dimensions": derived,
             "scale_mm_per_px": round(1.0 / scale, 4),
             "method": ("orthographic_outline_traced_from_the_depth_buffer"
                        if mode == "outline" else
