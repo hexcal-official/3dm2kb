@@ -126,8 +126,10 @@ def create_server(root: Path) -> FastMCP:
                        width: int = 1600, height: int = 1200, min_angle: float = 20.0,
                        out_dir: str = "exports", clip_min: list[float] | None = None,
                        clip_max: list[float] | None = None,
-                       curve_samples: int = 8, uv_steps: int = 4) -> dict[str, Any]:
-        """Write one selection as a NEW SVG line drawing under out_dir: front, side, plan or iso, hidden lines removed by depth sampling, with overall selection dimensions. Exactly one selector, as in spec_facts. clip_min/clip_max cut an axis-aligned box in model units, which is the way to drop stray geometry such as unrouted cables. Creases below min_angle degrees are not drawn. Dimensions bound this selection only and are not a verification of them."""
+                       curve_samples: int = 8, uv_steps: int = 4,
+                       mode: Literal["outline", "edges"] = "outline",
+                       min_object_mm: float = 20.0) -> dict[str, Any]:
+        """Write one selection as a NEW SVG line drawing under out_dir: front, side, plan or iso, with overall selection dimensions in model units. mode="outline" (the default) traces the outline of what is visible, which is what a customer can read; mode="edges" projects every model edge, which is detailed and noisy. Exactly one selector, as in spec_facts. clip_min/clip_max cut an axis-aligned box in model units, the way to drop stray geometry such as unrouted cables. Parts smaller than min_object_mm are left out of outline drawings. Dimensions bound this selection only and are not a verification of them."""
         if (clip_min is None) != (clip_max is None):
             raise ValueError("clip_min and clip_max must be supplied together.")
         clip = None if clip_min is None else {"min": clip_min, "max": clip_max}
@@ -135,7 +137,8 @@ def create_server(root: Path) -> FastMCP:
         result = write_drawing(model, view=view, object_ids=object_ids, layer_path=layer_path,
                                product=product, width=width, height=height,
                                min_angle=min_angle, curve_samples=curve_samples,
-                               uv_steps=uv_steps, out_dir=store.export_dir(out_dir), clip=clip)
+                               uv_steps=uv_steps, out_dir=store.export_dir(out_dir), clip=clip,
+                               mode=mode, min_object_mm=min_object_mm)
         result["source"] = model.source(drawing=Path(result["output"]).name)
         result["next_steps"] = ["review the drawing before sending it to a customer",
                                 "clip a stray part (cables, packaging) and redraw if it intrudes",

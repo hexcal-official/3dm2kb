@@ -65,6 +65,8 @@ def main() -> None:
     drawing.add_argument("--width", type=int, default=1600)
     drawing.add_argument("--height", type=int, default=1200)
     drawing.add_argument("--min-angle", type=float, default=20.0)
+    drawing.add_argument("--mode", choices=("outline", "edges"), default="outline")
+    drawing.add_argument("--min-object-mm", type=float, default=20.0)
     drawing.add_argument("--out-dir", default="exports/drawings")
     drawing.add_argument("--clip-min", type=float, nargs=3)
     drawing.add_argument("--clip-max", type=float, nargs=3)
@@ -105,7 +107,8 @@ def main() -> None:
                 result = write_drawing(store.get(summary["source"]["model_id"]),
                                        product=args.product, layer_path=args.layer_path,
                                        view=args.view, width=args.width, height=args.height,
-                                       min_angle=args.min_angle,
+                                       min_angle=args.min_angle, mode=args.mode,
+                                       min_object_mm=args.min_object_mm,
                                        out_dir=store.export_dir(args.out_dir), clip=clip)
             elif args.command == "mesh":
                 result = write_mesh(store.get(summary["source"]["model_id"]),
