@@ -21,7 +21,7 @@ async def exercise(root, path):
             "spec_facts", "search_model",
             "get_object_details",
             "extract_annotations", "measure_geometry", "render_view", "export_mesh",
-            "export_knowledge", "close_model"}
+            "export_drawing", "export_knowledge", "close_model"}
 
         async def call(name, **args):
             result = await session.call_tool(name, args)
@@ -54,6 +54,11 @@ async def exercise(root, path):
                               product=grouped["products"]["items"][0]["product"])
         assert exported["output"].endswith(".stl")
         assert (path.parent / exported["output"]).is_file()
+        drawn = await call("export_drawing", model_id=mid, view="front", width=600,
+                           height=500,
+                           product=grouped["products"]["items"][0]["product"])
+        assert drawn["output"].endswith(".svg")
+        assert (path.parent / drawn["output"]).is_file()
         annotations = await call("extract_annotations", model_id=mid, limit=2)
         assert annotations["total"] > 0
         measured = await call("measure_geometry", model_id=mid, point_a=[0, 0, 0], point_b=[3, 4, 0])

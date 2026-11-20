@@ -8,6 +8,7 @@ import sys
 from importlib.metadata import version
 from pathlib import Path
 
+from .drawing import write_drawing
 from .knowledge import chunks, markdown
 from .mesh import FORMATS, write_mesh
 from .model import WARNINGS, ModelStore
@@ -56,6 +57,17 @@ def main() -> None:
     mesh.add_argument("--product")
     mesh.add_argument("--layer-path")
     mesh.add_argument("--out-dir", default="exports/meshes")
+    drawing = sub.add_parser("drawing", help="Export one product or layer as a new SVG drawing")
+    drawing.add_argument("path")
+    drawing.add_argument("--product")
+    drawing.add_argument("--layer-path")
+    drawing.add_argument("--view", choices=["front", "side", "plan", "iso"], default="front")
+    drawing.add_argument("--width", type=int, default=1600)
+    drawing.add_argument("--height", type=int, default=1200)
+    drawing.add_argument("--min-angle", type=float, default=20.0)
+    drawing.add_argument("--out-dir", default="exports/drawings")
+    drawing.add_argument("--clip-min", type=float, nargs=3)
+    drawing.add_argument("--clip-max", type=float, nargs=3)
     args = parser.parse_args()
     try:
         if args.command in {None, "serve"}:
@@ -85,6 +97,16 @@ def main() -> None:
                                     view=args.view, width=args.width, height=args.height,
                                     azimuth=args.azimuth, elevation=args.elevation,
                                     out_dir=store.export_dir(args.out_dir), clip=clip)
+            elif args.command == "drawing":
+                if (args.clip_min is None) != (args.clip_max is None):
+                    raise ValueError("--clip-min and --clip-max must be supplied together.")
+                clip = None if args.clip_min is None else {"min": args.clip_min,
+                                                          "max": args.clip_max}
+                result = write_drawing(store.get(summary["source"]["model_id"]),
+                                       product=args.product, layer_path=args.layer_path,
+                                       view=args.view, width=args.width, height=args.height,
+                                       min_angle=args.min_angle,
+                                       out_dir=store.export_dir(args.out_dir), clip=clip)
             elif args.command == "mesh":
                 result = write_mesh(store.get(summary["source"]["model_id"]),
                                     format=args.format, product=args.product,
