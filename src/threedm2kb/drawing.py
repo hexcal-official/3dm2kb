@@ -171,6 +171,39 @@ def _edges(xyz, direction, min_angle_degrees: float, *, surfaces=None, objects=N
     return ids, first_index[corner[start][keep]], outline[keep].astype(np.int8)
 
 
+def _detail_dimensions(tri_u, tri_v, objects, size_u, size_v):
+    """Second dimension chain: the floor footprint and the panel above it.
+
+    The overall box leaves out the number a buyer asks first - how much floor
+    the product needs - so measure what actually stands on the ground.  A base
+    is rarely one object (two feet, four casters), so the footprint is the span
+    of every triangle in the bottom tenth of the model.
+    """
+    import numpy as np
+
+    lo_v = float(np.min(tri_v))
+    band = tri_v <= lo_v + 0.1 * size_v
+    found = {"span": None, "panel": None}
+    if bool(band.any()):
+        uu = tri_u[band]
+        span = float(uu.max() - uu.min())
+        if 0.3 * size_u <= span < 0.995 * size_u:
+            found["span"] = (span, float(uu.min()), float(uu.max()))
+    panel = None
+    for index in np.unique(objects):
+        mask = objects == index
+        uu = tri_u[mask]
+        vv = tri_v[mask]
+        width = float(uu.max() - uu.min())
+        height = float(vv.max() - vv.min())
+        if (width >= 0.5 * size_u and height <= max(40.0, 0.05 * size_v)
+                and vv.min() > lo_v + 0.2 * size_v):
+            if panel is None or vv.min() > panel[1]:
+                panel = (height, float(vv.min()))
+    found["panel"] = panel
+    return found
+
+
 def _depth_buffer(xyz, order, px, py, width, height):
     import numpy as np
 
@@ -400,7 +433,7 @@ def write_drawing(model, *, view: str = "front", object_ids: list[str] | None = 
                   min_feature_px: float = 1.5, min_object_mm: float = 20.0,
                   min_part_mm: float = 6.0, mode: str = "outline",
                   relief_px: float = 3.0, min_chain_px: float = 9.0,
-                  supersample: int = 2, annotate: bool = True,
+                  supersample: int = 2, annotate: bool = True, detail: bool = True,
                   show_hidden: bool = True, min_visible: float = 0.15,
                   hidden_min_px: float = 20.0) -> dict:
     if view not in VIEWS:
@@ -572,6 +605,7 @@ def write_drawing(model, *, view: str = "front", object_ids: list[str] | None = 
     label = product or layer_path or "selection"
     units = mesh["units"]
     dimensions = []
+    detail_texts = []
     measured = None
     if view in {"front", "side", "plan"}:
         try:
@@ -590,6 +624,20 @@ def write_drawing(model, *, view: str = "front", object_ids: list[str] | None = 
         dimensions.append((x0, y_dim, x1, y_dim, f"{dim_u:.1f}", offset))
         x_dim = x0 - offset
         dimensions.append((x_dim, y_bottom, x_dim, y_top, f"{dim_v:.1f}", offset))
+        detail_parts = None
+        if detail and view == "front":
+            detail_parts = _detail_dimensions(
+                u.reshape(-1, 3), v.reshape(-1, 3), objects, dim_u, dim_v)
+            base = detail_parts["span"]
+            if base is not None:
+                extra = 104
+                xa, y = to_px(base[1], v.min())
+                xb, _ = to_px(base[2], v.min())
+                dimensions.append((xa, y + extra, xb, y + extra, f"{base[0]:.1f}", extra))
+                detail_texts.append(f"{base[0]:.1f}")
+            under = detail_parts["panel"]
+            if under is not None:
+                detail_texts.append(f"{under[0]:.1f}")
 
     dim_svg = []
     for x0, y0, x1, y1, text, offset in dimensions:
@@ -669,6 +717,10 @@ viewBox="0 0 {width} {height}">
             "visible_segments": line_count, "chain_count": chain_count,
             "hidden_chain_count": hidden_count, "units": units,
             "bbox": mesh["bbox"], "dimensions": [d[4] for d in dimensions],
+            "detail_dimensions": detail_texts,
+            "clearance_from_lowest": (None if detail_parts is None
+                                      or detail_parts["panel"] is None else
+                                      round(detail_parts["panel"][1] - float(v.min()), 1)),
             "scale_mm_per_px": round(1.0 / scale, 4),
             "method": ("orthographic_outline_traced_from_the_depth_buffer"
                        if mode == "outline" else

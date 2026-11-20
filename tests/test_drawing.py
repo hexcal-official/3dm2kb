@@ -77,3 +77,18 @@ def test_visibility_marks_occluded_samples_only():
 def write_hidden(starts, ends, depths, zbuffer):
     from threedm2kb.drawing import _visible_runs
     return _visible_runs(starts, ends, depths, zbuffer, tolerance=1.0)
+
+
+def test_detail_dimensions_read_the_footprint_and_the_panel():
+    from threedm2kb.drawing import _detail_dimensions
+
+    # Two feet on the ground between 100 and 900, and a 25 mm panel overhead.
+    tri_u = np.array([[100.0, 900.0, 500.0], [0.0, 1000.0, 500.0]])
+    tri_v = np.array([[0.0, 0.0, 10.0], [400.0, 400.0, 425.0]])
+    objects = np.array([0, 1])
+    found = _detail_dimensions(tri_u, tri_v, objects, 1000.0, 500.0)
+    assert found["span"] is not None and found["span"][0] == pytest.approx(800.0)
+    assert found["panel"] is not None and found["panel"][0] == pytest.approx(25.0)
+    # A footprint as wide as the part itself says nothing; it must not be drawn.
+    tri_u = np.where(tri_u > 0, 1000.0, 0.0)
+    assert _detail_dimensions(tri_u, tri_v, objects, 1000.0, 500.0)["span"] is None

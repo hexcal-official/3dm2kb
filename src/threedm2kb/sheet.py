@@ -134,8 +134,18 @@ def write_sheet(model, *, object_ids: list[str] | None = None, layer_path: str |
     label = title or product or layer_path or "selection"
     stamp = date.today().isoformat()
     file_name = Path(model.source()["file"]).name
-    block_x, block_y, block_w = 1300, 1160, 1010
-    block_h = 300
+    block_x, block_y, block_w = 1300, 1140, 1010
+    block_h = 320
+    key_dims = []
+    front = drawn.get("front", {})
+    if front.get("detail_dimensions"):
+        digits = front["detail_dimensions"]
+        if len(digits) >= 1:
+            key_dims.append(f"脚跨 {digits[0]}")
+        if len(digits) >= 2:
+            key_dims.append(f"板厚 {digits[1]}")
+    if front.get("clearance_from_lowest"):
+        key_dims.append(f"净空 {front['clearance_from_lowest']}")
     rows = [
         ("产品", label),
         ("视图", "/".join(LABELS[view] for view in chosen)),
@@ -144,6 +154,10 @@ def write_sheet(model, *, object_ids: list[str] | None = None, layer_path: str |
         ("文件", file_name),
         ("日期", stamp),
     ]
+    if key_dims:
+        split = [f"脚跨 {key_dims[0].split()[-1]}"] if key_dims[0].startswith("脚跨") else []
+        rest = [item for item in key_dims if not item.startswith("脚跨")]
+        rows.insert(4, ("关键尺寸", [*split, " · ".join(rest)] if split else " · ".join(rest)))
     block = [f'<rect x="{block_x}" y="{block_y}" width="{block_w}" height="{block_h}" '
              f'fill="none" stroke="#1f2933" stroke-width="1.6"/>',
              f'<line x1="{block_x + 150}" y1="{block_y}" x2="{block_x + 150}" '
@@ -155,8 +169,11 @@ def write_sheet(model, *, object_ids: list[str] | None = None, layer_path: str |
                      f'y2="{top:.1f}" stroke="#1f2933" stroke-width="1"/>')
         block.append(f'<text x="{block_x + 14:.1f}" y="{top + line_h * 0.68:.1f}" '
                      f'fill="#1f2933" font-size="20">{key}</text>')
-        block.append(f'<text x="{block_x + 166:.1f}" y="{top + line_h * 0.68:.1f}" '
-                     f'fill="#1f2933" font-size="20">{value}</text>')
+        lines = value if isinstance(value, list) else [value]
+        for line_index, line in enumerate(lines):
+            dy = line_h * 0.68 + (line_index - (len(lines) - 1) / 2) * 24
+            block.append(f'<text x="{block_x + 166:.1f}" y="{top + dy:.1f}" '
+                         f'fill="#1f2933" font-size="20">{line}</text>')
 
     notes = [
         NOTE,
