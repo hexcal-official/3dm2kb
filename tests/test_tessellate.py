@@ -46,3 +46,44 @@ def test_instance_triangles_land_where_the_instance_is_placed(cad):
         assert abs(value - low) <= 3.5, (value, low)
     for high, value in zip(bounds["max"], mesh["bbox"]["max"], strict=True):
         assert abs(value - high) <= 3.5, (value, high)
+
+
+@pytest.fixture
+def mirrored(tmp_path):
+    import rhino3dm as r
+
+    model = r.File3dm()
+    model.Settings.ModelUnitSystem = r.UnitSystem.Millimeters
+    root_index = model.Layers.Add(r.Layer())
+    root = model.Layers[root_index]
+    root.Name = "产品"
+    root_index = model.Layers.Add(root)
+
+    attributes = r.ObjectAttributes()
+    attributes.LayerIndex = root_index
+    solid = r.Brep.CreateFromBoundingBox(r.BoundingBox(r.Point3d(0, 0, 0), r.Point3d(20, 10, 30)))
+    model.Objects.AddBrep(solid, attributes)
+    definition_index = model.InstanceDefinitions.Add(
+        "Part", "mirrored part", "", "", r.Point3d(0, 0, 0), (solid,), (attributes,))
+    # A mirror in X flips triangle winding unless the tessellator re-orients it.
+    transform = r.Transform.Scale(r.Plane.WorldXY(), -1.0, 1.0, 1.0)
+    definition = model.InstanceDefinitions[definition_index]
+    placed = model.Objects.AddInstanceObject(r.InstanceReference(definition.Id, transform), attributes)
+    path = tmp_path / "mirrored.3dm"
+    model.Write(str(path), 7)
+    return path, str(placed)
+
+
+def test_mirrored_instance_keeps_outward_winding(mirrored, tmp_path):
+    import numpy as np
+
+    path, placed_id = mirrored
+    store = ModelStore(tmp_path)
+    model = store.get(store.open(path.name)["source"]["model_id"])
+    mesh = triangles(model, object_ids=[placed_id])
+    xyz = np.frombuffer(mesh["xyz"], dtype=np.float32).reshape(-1, 3, 3).astype(np.float64)
+    assert mesh["triangle_count"] > 0
+    centre = xyz.reshape(-1, 3).mean(axis=0)
+    normals = np.cross(xyz[:, 1] - xyz[:, 0], xyz[:, 2] - xyz[:, 0])
+    outward = ((xyz.mean(axis=1) - centre) * normals).sum(axis=1)
+    assert (outward > 0).mean() > 0.8

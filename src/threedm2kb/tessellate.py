@@ -130,6 +130,29 @@ class _Sink:
         self.xyz.extend(c)
 
 
+def _det3(matrix: list[float]) -> float:
+    """Determinant of the linear part of a transform (negative means mirrored)."""
+    return (matrix[0] * (matrix[5] * matrix[10] - matrix[6] * matrix[9])
+            - matrix[1] * (matrix[4] * matrix[10] - matrix[6] * matrix[8])
+            + matrix[2] * (matrix[4] * matrix[9] - matrix[5] * matrix[8]))
+
+
+def _orient(sink: _Sink, first: int, matrix: list[float]) -> None:
+    """Keep triangle winding outward through a mirroring transform.
+
+    A negative determinant flips the winding, so every face of a mirrored part
+    would be reported back-facing: such parts lost their detail lines (only the
+    silhouette survived) and shaded wrong in renders.
+    """
+    if _det3(matrix) >= 0:
+        return
+    xyz = sink.xyz
+    for triangle in range(first, len(xyz) // 9):
+        a = triangle * 9
+        for k in range(3):
+            xyz[a + 3 + k], xyz[a + 6 + k] = xyz[a + 6 + k], xyz[a + 3 + k]
+
+
 def _brep(brep: Any, matrix: list[float], sink: _Sink, samples: int, grid: int,
           stats: dict) -> None:
     for face in brep.Faces:
@@ -230,10 +253,14 @@ def triangles(model: Model, *, object_ids: list[str] | None = None, layer_path: 
                 walk(str(child), combined, (*stack, did))
         elif isinstance(geometry, rhino.Brep):
             stats["placed_leaves"] += 1
+            first = len(sink.xyz) // 9
             _brep(geometry, matrix, sink, curve_samples, uv_steps, stats)
+            _orient(sink, first, matrix)
         elif isinstance(geometry, rhino.Mesh):
             stats["placed_leaves"] += 1
+            first = len(sink.xyz) // 9
             _mesh(geometry, matrix, sink)
+            _orient(sink, first, matrix)
         else:
             issues.append({"object_id": oid, "reason": f"no triangles for {type(geometry).__name__}"})
 
