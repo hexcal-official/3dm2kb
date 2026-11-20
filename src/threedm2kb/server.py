@@ -8,11 +8,12 @@ from mcp.types import ToolAnnotations
 
 from .knowledge import export
 from .model import ModelStore
-from .products import products
+from .products import facts, products
 
 GUIDE = """3dm2kb reads local Rhino .3dm design files without Rhino or a cloud service.
 Start with list_models, open_model(path), then use source.model_id on subsequent calls.
 list_products groups placed objects into layer-root assemblies and gives each a product name.
+spec_facts turns one product selection into citable facts, each with method and limitations.
 Use search_model to find exact layer paths and object IDs. Empty queries list entities.
 All list/extraction/export tools are paginated: continue with next_offset until null.
 Search includes hidden and block-definition objects by default so design notes remain discoverable.
@@ -59,6 +60,15 @@ def create_server(root: Path) -> FastMCP:
                       limit: int = 20) -> dict[str, Any]:
         """Group placed objects by their layer-path root into product assemblies, with envelope bounds, block counts and text counts. A group is the file author's organisation unit, not a certified product structure or BOM. Paginated."""
         return products(store.get(model_id), include_hidden, offset, limit)
+
+    @server.tool(annotations=read)
+    def spec_facts(model_id: str, product: str | None = None, layer_path: str | None = None,
+                   object_ids: list[str] | None = None, include_hidden: bool = False,
+                   max_callouts: int = 60) -> dict[str, Any]:
+        """Derive deterministic facts for one product selection: envelope, flat panels, clearance under the largest panel, declared insert callouts, placed block instances and stored text. Exactly one selector: a product name from list_products, an exact layer_path, or object_ids. Every fact carries method, evidence_kind, source and limitations; geometry bounds are not shipping specifications. Notes found beyond this selection are returned under callouts_declared_elsewhere with their owning block definition or layer."""
+        return facts(store.get(model_id), product=product, layer_path=layer_path,
+                     object_ids=object_ids, include_hidden=include_hidden,
+                     max_callouts=max_callouts)
 
     @server.tool(annotations=read)
     def search_model(model_id: str, query: str = "",

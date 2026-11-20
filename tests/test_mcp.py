@@ -17,7 +17,8 @@ async def exercise(root, path):
         assert "next_offset" in init.instructions
         tools = await session.list_tools()
         assert {t.name for t in tools.tools} == {
-            "list_models", "open_model", "get_model_summary", "list_products", "search_model",
+            "list_models", "open_model", "get_model_summary", "list_products",
+            "spec_facts", "search_model",
             "get_object_details",
             "extract_annotations", "measure_geometry", "export_knowledge", "close_model"}
 
@@ -37,6 +38,12 @@ async def exercise(root, path):
         objects = await call("search_model", model_id=mid, include_definitions=False, limit=2)
         await call("get_object_details", model_id=mid,
                    object_ids=[i["object_id"] for i in objects["items"]])
+        grouped = await call("list_products", model_id=mid)
+        assert grouped["product_count"] >= 1
+        facts = await call("spec_facts", model_id=mid,
+                           product=grouped["products"]["items"][0]["product"])
+        assert facts["fact_count"] >= 1
+        assert all(row["method"] for row in facts["facts"])
         annotations = await call("extract_annotations", model_id=mid, limit=2)
         assert annotations["total"] > 0
         measured = await call("measure_geometry", model_id=mid, point_a=[0, 0, 0], point_b=[3, 4, 0])
