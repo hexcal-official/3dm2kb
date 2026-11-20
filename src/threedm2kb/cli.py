@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .knowledge import chunks, markdown
 from .model import WARNINGS, ModelStore
+from .render import VIEWS, render_png
 
 
 def client_config(root: Path) -> dict:
@@ -36,6 +37,18 @@ def main() -> None:
     export.add_argument("--layer-path")
     export.add_argument("--visible-only", action="store_true")
     export.add_argument("--placed-only", action="store_true")
+    render = sub.add_parser("render", help="Render one product or layer to a new PNG")
+    render.add_argument("path")
+    render.add_argument("--product")
+    render.add_argument("--layer-path")
+    render.add_argument("--view", choices=sorted(VIEWS), default="iso")
+    render.add_argument("--width", type=int, default=1600)
+    render.add_argument("--height", type=int, default=1200)
+    render.add_argument("--azimuth", type=float)
+    render.add_argument("--elevation", type=float)
+    render.add_argument("--out-dir", default="exports")
+    render.add_argument("--clip-min", type=float, nargs=3)
+    render.add_argument("--clip-max", type=float, nargs=3)
     args = parser.parse_args()
     try:
         if args.command in {None, "serve"}:
@@ -55,6 +68,16 @@ def main() -> None:
             summary = store.open(args.path)
             if args.command == "inspect":
                 result = summary
+            elif args.command == "render":
+                if (args.clip_min is None) != (args.clip_max is None):
+                    raise ValueError("--clip-min and --clip-max must be supplied together.")
+                clip = None if args.clip_min is None else {"min": args.clip_min,
+                                                          "max": args.clip_max}
+                result = render_png(store.get(summary["source"]["model_id"]),
+                                    product=args.product, layer_path=args.layer_path,
+                                    view=args.view, width=args.width, height=args.height,
+                                    azimuth=args.azimuth, elevation=args.elevation,
+                                    out_dir=store.export_dir(args.out_dir), clip=clip)
             else:
                 output = args.output.expanduser().resolve()
                 # Never overwrite a CAD file or any existing user file.

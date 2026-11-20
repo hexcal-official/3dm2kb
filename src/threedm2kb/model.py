@@ -385,6 +385,25 @@ class ModelStore:
             raise ValueError("File must be an existing .3dm file.")
         return candidate
 
+    def export_dir(self, relative: str = "exports") -> Path:
+        """Resolve a writable output directory inside the root and create it if needed.
+
+        Exports are always new files: the source CAD is read-only, and nothing outside
+        the configured root is reachable.
+        """
+        if not relative:
+            raise ValueError("out_dir must name a directory inside the model root.")
+        candidate = Path(relative).expanduser()
+        if candidate.is_absolute():
+            raise ValueError("out_dir must be relative to the model root.")
+        target = (self.root / candidate).resolve()
+        if not target.is_relative_to(self.root):
+            raise ValueError("out_dir must be within the configured model root.")
+        if target == self.root or target.suffix.casefold() == ".3dm":
+            raise ValueError("out_dir must be a directory, not the model root or a .3dm file.")
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+
     def discover(self, query: str = "", offset: int = 0, limit: int = 20) -> dict:
         rows = []
         for p in sorted(self.root.rglob("*")):

@@ -9,6 +9,8 @@ authors = [
 requires-python = ">=3.11"
 dependencies = [
     "mcp>=1.26,<2",
+    "numpy>=2,<3",
+    "pillow>=11,<13",
     "rhino3dm>=8.17,<9",
 ]
 

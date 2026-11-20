@@ -20,7 +20,8 @@ async def exercise(root, path):
             "list_models", "open_model", "get_model_summary", "list_products",
             "spec_facts", "search_model",
             "get_object_details",
-            "extract_annotations", "measure_geometry", "export_knowledge", "close_model"}
+            "extract_annotations", "measure_geometry", "render_view", "export_knowledge",
+            "close_model"}
 
         async def call(name, **args):
             result = await session.call_tool(name, args)
@@ -44,6 +45,11 @@ async def exercise(root, path):
                            product=grouped["products"]["items"][0]["product"])
         assert facts["fact_count"] >= 1
         assert all(row["method"] for row in facts["facts"])
+        rendered = await call("render_view", model_id=mid, view="front", width=400,
+                              height=300,
+                              product=grouped["products"]["items"][0]["product"])
+        assert rendered["output"].endswith(".png")
+        assert (path.parent / rendered["output"]).is_file()
         annotations = await call("extract_annotations", model_id=mid, limit=2)
         assert annotations["total"] > 0
         measured = await call("measure_geometry", model_id=mid, point_a=[0, 0, 0], point_b=[3, 4, 0])
