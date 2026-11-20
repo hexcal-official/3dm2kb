@@ -318,6 +318,56 @@ def _trace_outline(zbuffer, tolerance, min_length=0.0):
     return chains
 
 
+def _hidden_chains(xyz, objects, order, px, py, width, height, zbuffer, tolerance,
+                   relief, min_chain_px, min_visible=0.15):
+    """Silhouettes of parts that sit behind the front surface.
+
+    An outline trace of the whole selection can only show what the eye sees, so
+    a part behind another part disappears. Tracing each part on its own and
+    asking the global depth buffer whether that part owns the pixel separates
+    the two: a chain the buffer does not confirm is drawn dashed.
+    """
+    import numpy as np
+
+    hidden = []
+    for index in np.unique(objects):
+        mask = objects == index
+        if int(np.count_nonzero(mask)) < 2:
+            continue
+        own, _ = _depth_buffer(xyz[mask], order, px[mask], py[mask], width, height)
+        for chain in _trace_outline(own, relief, min_chain_px):
+            xs = np.clip(np.rint([[point[0] for point in chain]]).astype(int).ravel(),
+                         0, width - 1)
+            ys = np.clip(np.rint([[point[1] for point in chain]]).astype(int).ravel(),
+                         0, height - 1)
+            own_depth = own[ys, xs]
+            front = zbuffer[ys, xs]
+            known = np.isfinite(own_depth) & np.isfinite(front)
+            if not known.any():
+                continue
+            visible = front[known] <= own_depth[known] + tolerance
+            if visible.mean() < min_visible:
+                hidden.append(chain)
+    return hidden
+
+
+def _drop_near_visible(hidden, visible, tolerance=3.0):
+    """Drop hidden chains that only repeat an edge already drawn solid."""
+    if not hidden or not visible:
+        return hidden
+    occupied = set()
+    for chain in visible:
+        for x, y in chain:
+            occupied.add((int(round(x / tolerance)), int(round(y / tolerance))))
+    kept = []
+    for chain in hidden:
+        near = sum(1 for x, y in chain
+                   if (int(round(x / tolerance)), int(round(y / tolerance))) in occupied)
+        if near / max(len(chain), 1) < 0.25:
+            kept.append(chain)
+    return kept
+
+
 def _visible_runs(starts, ends, depths, zbuffer, tolerance, samples=SAMPLES):
     """Return, per segment, a boolean matrix of samples that are not occluded."""
     import numpy as np
@@ -345,14 +395,20 @@ def write_drawing(model, *, view: str = "front", object_ids: list[str] | None = 
                   layer_path: str | None = None, product: str | None = None,
                   width: int = 1600, height: int = 1200, min_angle: float = 20.0,
                   curve_samples: int = 8, uv_steps: int = 4, out_dir: Path,
-                  clip: dict | None = None, small_part_mm: float = 20.0,
+                  clip: dict | None = None, hide_objects: list[str] | None = None,
+                  small_part_mm: float = 20.0,
                   min_feature_px: float = 1.5, min_object_mm: float = 20.0,
                   min_part_mm: float = 6.0, mode: str = "outline",
-                  relief_px: float = 2.0, min_chain_px: float = 6.0) -> dict:
+                  relief_px: float = 3.0, min_chain_px: float = 9.0,
+                  supersample: int = 2, annotate: bool = True,
+                  show_hidden: bool = True, min_visible: float = 0.15,
+                  hidden_min_px: float = 20.0) -> dict:
     if view not in VIEWS:
         raise ValueError(f"view must be one of {', '.join(VIEWS)}.")
     if mode not in ("outline", "edges"):
         raise ValueError('mode must be "outline" or "edges".')
+    if not 1 <= supersample <= 3:
+        raise ValueError("supersample must be between 1 and 3.")
     if not 400 <= width <= 5000 or not 300 <= height <= 5000:
         raise ValueError("width and height must be between 400x300 and 5000x5000 pixels.")
     if product is not None:
@@ -382,6 +438,24 @@ def write_drawing(model, *, view: str = "front", object_ids: list[str] | None = 
     surfaces = np.frombuffer(mesh["surfaces"], dtype=np.int32) if mesh.get("surfaces") else None
     objects = np.frombuffer(mesh["objects"], dtype=np.int32) if mesh.get("objects") else None
     members = np.frombuffer(mesh["members"], dtype=np.int32) if mesh.get("members") else None
+    if hide_objects and objects is not None:
+        known = {str(g["object_id"]).lower(): index for index, g in enumerate(mesh["groups"])}
+        unknown = [item for item in hide_objects
+                   if str(item).strip().lower() not in known
+                   and str(item).strip().lower() not in
+                   {key[:8] for key in known}]
+        if unknown:
+            raise ValueError("Unknown object id in hide_objects: " + ", ".join(unknown))
+        hidden_index = {index for key, index in known.items()
+                        if key in {str(item).strip().lower() for item in hide_objects}
+                        or key[:8] in {str(item).strip().lower() for item in hide_objects}}
+        keep_triangles = ~np.isin(objects, list(hidden_index))
+        if not keep_triangles.any():
+            raise ValueError("hide_objects removed every object; nothing to draw.")
+        xyz = xyz[keep_triangles]
+        surfaces, objects = surfaces[keep_triangles], objects[keep_triangles]
+        if members is not None:
+            members = members[keep_triangles]
     if min_part_mm and members is not None and len(mesh.get("member_spans") or ()):
         part_spans = np.array(mesh["member_spans"], dtype=float)
         big_part = part_spans[members] >= min_part_mm
@@ -426,12 +500,36 @@ def write_drawing(model, *, view: str = "front", object_ids: list[str] | None = 
     # cannot be told apart from the surface it sits on at this resolution.
     tolerance = 1.2 / scale
     candidate_edges = 0
+    hidden_path = ""
+    hidden_count = 0
     if mode == "outline":
         # The outline of what the eye sees: no reading of a face grid, so the
         # mechanism inside an assembly cannot become a thicket of lines.
-        chains = _trace_outline(zbuffer, relief_px / scale, min_chain_px)
+        # Trace at a multiple of the output resolution so a curve resolves as a
+        # curve: at one pixel per millimetre a 30 mm radius is a decagon.
+        ss = supersample
+        if ss > 1:
+            zbuffer_ss, _ = _depth_buffer(xyz, order, (px * ss).reshape(-1, 3),
+                                          (py * ss).reshape(-1, 3), width * ss, height * ss)
+            chains = _trace_outline(zbuffer_ss, relief_px / scale, min_chain_px * ss)
+            chains = [[(x / ss, y / ss) for x, y in chain] for chain in chains]
+        else:
+            chains = _trace_outline(zbuffer, relief_px / scale, min_chain_px)
         line_count = int(sum(len(chain) - 1 for chain in chains))
         chain_count = len(chains)
+        hidden_path = ""
+        hidden_count = 0
+        if show_hidden and objects is not None:
+            hidden = _hidden_chains(xyz, objects, order, px.reshape(-1, 3),
+                                    py.reshape(-1, 3), width, height, zbuffer,
+                                    tolerance, relief_px / scale, hidden_min_px,
+                                    min_visible=min_visible)
+            hidden = _drop_near_visible(hidden, chains)
+            hidden_count = len(hidden)
+            hidden_path = " ".join(
+                f"M{chain[0][0]:.1f} {chain[0][1]:.1f}"
+                + "".join(f"L{x:.1f} {y:.1f}" for x, y in chain[1:])
+                for chain in hidden)
         outline_path = " ".join(
             f"M{chain[0][0]:.1f} {chain[0][1]:.1f}"
             + "".join(f"L{x:.1f} {y:.1f}" for x, y in chain[1:])
@@ -514,35 +612,48 @@ def write_drawing(model, *, view: str = "front", object_ids: list[str] | None = 
             dim_svg.append(f'<line x1="{x - 5:.1f}" y1="{y - 5:.1f}" '
                            f'x2="{x + 5:.1f}" y2="{y + 5:.1f}"/>')
 
-    bar_mm = 100.0
-    bar_px = bar_mm * scale
-    bar_y = height - 62.0
-    bar_x = pad_left - 60
-    scale_svg = (f'<line x1="{bar_x:.1f}" y1="{bar_y:.1f}" x2="{bar_x + bar_px:.1f}" '
-                 f'y2="{bar_y:.1f}"/><line x1="{bar_x:.1f}" y1="{bar_y - 6:.1f}" '
-                 f'x2="{bar_x:.1f}" y2="{bar_y + 6:.1f}"/>'
-                 f'<line x1="{bar_x + bar_px:.1f}" y1="{bar_y - 6:.1f}" '
-                 f'x2="{bar_x + bar_px:.1f}" y2="{bar_y + 6:.1f}"/>'
-                 f'<text x="{bar_x:.1f}" y="{bar_y + 24:.1f}" stroke="none">'
-                 f'{bar_mm:.0f} mm</text>')
-
     title = CAPTION.format(name="drawing", view=view, units=units)
-    caption = (f"{title} - {mesh['triangle_count']} triangles, {line_count} visible "
-               f"segments, hidden-line removal by depth sampling")
+    if mode == "outline":
+        caption = (f"{title} - {mesh['triangle_count']} triangles, {chain_count} contour "
+                   f"chains traced at {supersample}x")
+    else:
+        caption = (f"{title} - {mesh['triangle_count']} triangles, {line_count} visible "
+                   f"segments, hidden-line removal by depth sampling")
+
+    # A sheet supplies its own scale bar and caption, so a view placed on one
+    # can be drawn bare; a standalone export keeps them.
+    scale_svg = ""
+    caption_svg = ""
+    title_svg = ""
+    if annotate:
+        title_svg = (f'<g fill="#2f6bb3" font-family="Hiragino Sans GB, PingFang SC, '
+                     f'sans-serif" font-size="20"><text x="{width / 2:.0f}" y="46" '
+                     f'text-anchor="middle">{label} - {view}</text></g>')
+        bar_mm = 100.0
+        bar_px = bar_mm * scale
+        bar_y = height - 62.0
+        bar_x = pad_left - 60
+        scale_svg = (f'<line x1="{bar_x:.1f}" y1="{bar_y:.1f}" x2="{bar_x + bar_px:.1f}" '
+                     f'y2="{bar_y:.1f}"/><line x1="{bar_x:.1f}" y1="{bar_y - 6:.1f}" '
+                     f'x2="{bar_x:.1f}" y2="{bar_y + 6:.1f}"/>'
+                     f'<line x1="{bar_x + bar_px:.1f}" y1="{bar_y - 6:.1f}" '
+                     f'x2="{bar_x + bar_px:.1f}" y2="{bar_y + 6:.1f}"/>'
+                     f'<text x="{bar_x:.1f}" y="{bar_y + 24:.1f}" stroke="none">'
+                     f'{bar_mm:.0f} mm</text>')
+        caption_svg = (f'<g fill="#4a5568" font-family="Hiragino Sans GB, PingFang SC, '
+                       f'sans-serif" font-size="15"><text x="{pad_left - 45}" '
+                       f'y="{height - 22}">{caption}</text></g>')
     svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" \
 viewBox="0 0 {width} {height}">
 <rect width="{width}" height="{height}" fill="#ffffff"/>
 <g fill="none" stroke="#1f2933" stroke-linecap="round">
 <path class="edge outline" stroke-width="1.1" d="{outline_path}"/>
 <path class="edge crease" stroke-width="0.55" d="{crease_path}"/>
+<path class="edge hidden" stroke-width="0.75" stroke-dasharray="12 5" d="{hidden_path}"/>
 </g>
 <g fill="none" stroke="#2f6bb3" stroke-width="0.9">{''.join(dim_svg)}{scale_svg}</g>
-<g fill="#2f6bb3" font-family="Hiragino Sans GB, PingFang SC, sans-serif" font-size="20">
-<text x="{width / 2:.0f}" y="46" text-anchor="middle">{label} - {view}</text>
-</g>
-<g fill="#4a5568" font-family="Hiragino Sans GB, PingFang SC, sans-serif" font-size="15">
-<text x="{pad_left - 45}" y="{height - 22}">{caption}</text>
-</g>
+{title_svg}
+{caption_svg}
 </svg>
 """
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -555,7 +666,8 @@ viewBox="0 0 {width} {height}">
     return {"output": output.as_posix(), "format": "svg", "bytes": target.stat().st_size,
             "view": order, "width": width, "height": height,
             "triangle_count": mesh["triangle_count"], "edge_count": int(candidate_edges),
-            "visible_segments": line_count, "chain_count": chain_count, "units": units,
+            "visible_segments": line_count, "chain_count": chain_count,
+            "hidden_chain_count": hidden_count, "units": units,
             "bbox": mesh["bbox"], "dimensions": [d[4] for d in dimensions],
             "scale_mm_per_px": round(1.0 / scale, 4),
             "method": ("orthographic_outline_traced_from_the_depth_buffer"
