@@ -9,6 +9,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 from .knowledge import chunks, markdown
+from .mesh import FORMATS, write_mesh
 from .model import WARNINGS, ModelStore
 from .render import VIEWS, render_png
 
@@ -49,6 +50,12 @@ def main() -> None:
     render.add_argument("--out-dir", default="exports")
     render.add_argument("--clip-min", type=float, nargs=3)
     render.add_argument("--clip-max", type=float, nargs=3)
+    mesh = sub.add_parser("mesh", help="Export one product or layer as a new STL or GLB file")
+    mesh.add_argument("path")
+    mesh.add_argument("--format", choices=list(FORMATS), default="stl")
+    mesh.add_argument("--product")
+    mesh.add_argument("--layer-path")
+    mesh.add_argument("--out-dir", default="exports/meshes")
     args = parser.parse_args()
     try:
         if args.command in {None, "serve"}:
@@ -78,6 +85,11 @@ def main() -> None:
                                     view=args.view, width=args.width, height=args.height,
                                     azimuth=args.azimuth, elevation=args.elevation,
                                     out_dir=store.export_dir(args.out_dir), clip=clip)
+            elif args.command == "mesh":
+                result = write_mesh(store.get(summary["source"]["model_id"]),
+                                    format=args.format, product=args.product,
+                                    layer_path=args.layer_path,
+                                    out_dir=store.export_dir(args.out_dir))
             else:
                 output = args.output.expanduser().resolve()
                 # Never overwrite a CAD file or any existing user file.
