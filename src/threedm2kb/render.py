@@ -59,6 +59,33 @@ def camera(view: str, azimuth: float | None, elevation: float | None) -> dict:
             "right": right, "up": up}
 
 
+FONT_CANDIDATES = ("/System/Library/Fonts/Hiragino Sans GB.ttc",
+                   "/System/Library/Fonts/STHeiti Light.ttc",
+                   "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                   "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc")
+
+
+def _caption_font(size: int, text: str):
+    """Pick a font that can actually draw the caption.
+
+    The default bitmap font has no CJK glyphs, so a picklist name would come out
+    as a row of boxes; where no CJK font is installed the caption is left off
+    rather than rendered as noise.
+    """
+    from PIL import ImageFont
+
+    font = ImageFont.load_default(size=size)
+    if text.isascii():
+        return font
+    for candidate in FONT_CANDIDATES:
+        if Path(candidate).exists():
+            try:
+                return ImageFont.truetype(candidate, size=size)
+            except OSError:
+                continue
+    return None
+
+
 def _slug(text: str) -> str:
     cleaned = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in text).strip("-")
     return (cleaned or "view")[:48]
@@ -82,7 +109,7 @@ def render_png(model: Model, *, object_ids: list[str] | None = None,
                background: int = 248, clip: dict | None = None,
                hide_objects: list[str] | None = None) -> dict:
     import numpy as np
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageDraw
 
     if not 200 <= width <= 4000 or not 200 <= height <= 4000:
         raise ValueError("width and height must be between 200 and 4000 pixels.")
@@ -202,11 +229,11 @@ def render_png(model: Model, *, object_ids: list[str] | None = None,
     picture = Image.fromarray(image, mode="RGB")
     draw = ImageDraw.Draw(picture)
     name = product or layer_path or "selection"
-    if not name.isascii():
-        name = "selection"  # the caption font has no CJK glyphs
+    size = max(14, min(width, height) // 45)
     label = CAPTION.format(name=name, view=view, units=mesh["units"])
-    font = ImageFont.load_default(size=max(14, min(width, height) // 45))
-    draw.text((18, height - 34), label, fill=(60, 60, 60), font=font)
+    font = _caption_font(size, name)
+    if font is not None:
+        draw.text((18, height - 34), label, fill=(60, 60, 60), font=font)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = _slug(f"{Path(model.source()['file']).stem}-{product or layer_path or 'selection'}-{view}")
