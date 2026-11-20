@@ -101,6 +101,12 @@ class _Sink:
 
     def __init__(self) -> None:
         self.xyz = array("f")
+        self.surfaces = array("i")
+        self.objects = array("i")
+        self.members = array("i")
+        self.surface = 0
+        self.object_index = 0
+        self.member_index = 0
         self.clip: tuple[float, float, float, float, float, float] | None = None
         self.dropped_clip = 0
         self.dropped_degenerate = 0
@@ -128,6 +134,25 @@ class _Sink:
         self.xyz.extend(a)
         self.xyz.extend(b)
         self.xyz.extend(c)
+        self.surfaces.append(self.surface)
+        self.objects.append(self.object_index)
+        self.members.append(self.member_index)
+
+
+def _member_index(spans: list[float], geometry: Any) -> int:
+    """Register one leaf part and return its index.
+
+    A drawing needs to know how large the *part* a triangle belongs to is: a
+    block instance placed as one object still contains dozens of screws, and at
+    sheet scale those are a smudge, not a line.
+    """
+    try:
+        box = geometry.GetBoundingBox()
+        span = max(box.Max.X - box.Min.X, box.Max.Y - box.Min.Y, box.Max.Z - box.Min.Z)
+    except (AttributeError, TypeError, ValueError):
+        span = 0.0
+    spans.append(float(span))
+    return len(spans) - 1
 
 
 def _det3(matrix: list[float]) -> float:
@@ -155,8 +180,11 @@ def _orient(sink: _Sink, first: int, matrix: list[float]) -> None:
 
 def _brep(brep: Any, matrix: list[float], sink: _Sink, samples: int, grid: int,
           stats: dict) -> None:
-    for face in brep.Faces:
+    for index, face in enumerate(brep.Faces):
         stats["faces"] += 1
+        # Tag the source face so a drawing can tell a real crease from a seam
+        # between two facets of the same smooth surface.
+        sink.surface = index
         if face.IsPlanar() and len(face.Loops):
             stats["planar_faces"] += 1
             outer = [loop for loop in face.Loops if loop.LoopType == rhino.BrepLoopType.Outer]
@@ -190,7 +218,8 @@ def _brep(brep: Any, matrix: list[float], sink: _Sink, samples: int, grid: int,
 
 
 def _mesh(mesh: Any, matrix: list[float], sink: _Sink) -> None:
-    for face in mesh.Faces:
+    for index, face in enumerate(mesh.Faces):
+        sink.surface = index
         a, b, c, d = face
         pa = mesh.Vertices[a]
         pb = mesh.Vertices[b]
@@ -224,6 +253,7 @@ def triangles(model: Model, *, object_ids: list[str] | None = None, layer_path: 
         raise ValueError("Provide object_ids or layer_path.")
 
     sink = _Sink()
+    member_spans: list[float] = []
     stats = {"objects": len(roots), "placed_leaves": 0, "faces": 0, "planar_faces": 0,
              "curved_faces": 0, "instances": 0}
     issues: list[dict] = []
@@ -253,18 +283,20 @@ def triangles(model: Model, *, object_ids: list[str] | None = None, layer_path: 
                 walk(str(child), combined, (*stack, did))
         elif isinstance(geometry, rhino.Brep):
             stats["placed_leaves"] += 1
+            sink.member_index = _member_index(member_spans, geometry)
             first = len(sink.xyz) // 9
             _brep(geometry, matrix, sink, curve_samples, uv_steps, stats)
             _orient(sink, first, matrix)
         elif isinstance(geometry, rhino.Mesh):
             stats["placed_leaves"] += 1
+            sink.member_index = _member_index(member_spans, geometry)
             first = len(sink.xyz) // 9
             _mesh(geometry, matrix, sink)
             _orient(sink, first, matrix)
         else:
             issues.append({"object_id": oid, "reason": f"no triangles for {type(geometry).__name__}"})
 
-    for oid in roots:
+    for object_index, oid in enumerate(roots):
         obj = model.objects.get(oid)
         if obj is None:
             issues.append({"object_id": oid, "reason": "missing object"})
@@ -277,6 +309,7 @@ def triangles(model: Model, *, object_ids: list[str] | None = None, layer_path: 
         except (ValueError, TypeError):
             sink.clip = None
         start = len(sink.xyz) // 9
+        sink.object_index = object_index
         walk(oid, IDENTITY, ())
         groups.append({"object_id": oid, "first_triangle": start,
                        "triangle_count": len(sink.xyz) // 9 - start,
@@ -295,6 +328,8 @@ def triangles(model: Model, *, object_ids: list[str] | None = None, layer_path: 
     if sink.dropped_clip:
         notes.append(f"{sink.dropped_clip} triangles fell outside their own object's bounds and were dropped.")
     return {"units": model.units, "method": METHOD, "xyz": xyz, "triangle_count": count,
+            "surfaces": sink.surfaces, "objects": sink.objects,
+            "members": sink.members, "member_spans": member_spans,
             "bbox": bbox, "groups": groups, "stats": stats, "issues": issues[:50],
             "issue_count": len(issues), "caveats": notes,
             "dropped": {"outside_object_bounds": sink.dropped_clip,

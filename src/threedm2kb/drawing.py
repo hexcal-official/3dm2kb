@@ -23,6 +23,84 @@ UNCERTAIN = ("Hidden-line removal samples the depth buffer, so a surface seen at
              "grazing angle can lose or keep a line.")
 
 
+
+
+def _merge(starts, ends, kinds, *, angle_tolerance: float = 1.5,
+           offset_tolerance: float = 0.6, gap: float = 0.8):
+    """Collapse collinear, overlapping and duplicated screen-space segments.
+
+    A tessellated edge arrives here as many short pieces: two objects share an
+    outline, a straight edge is split at every vertex of its face, and a feature
+    a fraction of a pixel wide lands as two near-parallel lines. Merging them is
+    what keeps a line reading as one line.
+    """
+    import numpy as np
+
+    if not len(starts):
+        return starts, ends, kinds
+    direction = ends - starts
+    length = np.linalg.norm(direction, axis=1)
+    keep = length > 1e-9
+    starts, ends, kinds = starts[keep], ends[keep], kinds[keep]
+    direction, length = direction[keep], length[keep]
+    unit = direction / length[:, None]
+    angle = np.degrees(np.arctan2(unit[:, 1], unit[:, 0]))
+    # Canonicalise the direction so an edge drawn either way shares one key:
+    # a horizontal piece running left must not sit in its own 180-degree bucket.
+    flip = (unit[:, 1] < -1e-9) | ((np.abs(unit[:, 1]) <= 1e-9) & (unit[:, 0] < 0))
+    unit = np.where(flip[:, None], -unit, unit)
+    angle = np.where(flip, angle + 180.0, angle)
+    offset = unit[:, 0] * starts[:, 1] - unit[:, 1] * starts[:, 0]
+    order = np.lexsort((offset, angle))
+    angle, offset, unit, starts, ends, kinds = (angle[order], offset[order], unit[order],
+                                                starts[order], ends[order], kinds[order])
+    # Group by walking the sorted list rather than by rounding into buckets: a
+    # bucket boundary would split one line in two when its offset sits a
+    # thousandth of a pixel either side of the edge of the bucket.
+    groups: list = []
+    current: list = []
+    for index in range(len(angle)):
+        if current:
+            first = current[0]
+            if (abs(angle[index] - angle[first]) > angle_tolerance
+                    or abs(offset[index] - offset[first]) > offset_tolerance):
+                groups.append(np.array(current))
+                current = []
+        current.append(index)
+    if current:
+        groups.append(np.array(current))
+    out_start, out_end, out_kind = [], [], []
+    for group in groups:
+        axis_vector = unit[group[0]]
+        origin = offset[group[0]] * np.array([-axis_vector[1], axis_vector[0]])
+        lo = np.minimum(starts[group] @ axis_vector, ends[group] @ axis_vector)
+        hi = np.maximum(starts[group] @ axis_vector, ends[group] @ axis_vector)
+        order_in = np.argsort(lo)
+        lo, hi, kind = lo[order_in], hi[order_in], kinds[group][order_in]
+        run_lo, run_hi = lo[0], hi[0]
+        run_kind = kind[0]
+        for index in range(1, len(lo)):
+            if lo[index] <= run_hi + gap:
+                run_hi = max(run_hi, hi[index])
+                run_kind = max(run_kind, kind[index])
+                continue
+            out_start.append(origin + axis_vector * run_lo)
+            out_end.append(origin + axis_vector * run_hi)
+            out_kind.append(run_kind)
+            run_lo, run_hi, run_kind = lo[index], hi[index], kind[index]
+        out_start.append(origin + axis_vector * run_lo)
+        out_end.append(origin + axis_vector * run_hi)
+        out_kind.append(run_kind)
+    return (np.array(out_start), np.array(out_end),
+            np.array(out_kind, dtype=np.int8))
+
+
+def _path(starts, ends) -> str:
+    return " ".join(f"M{x0:.1f} {y0:.1f}L{x1:.1f} {y1:.1f}"
+                    for (x0, y0), (x1, y1) in zip(starts.round(1), ends.round(1), strict=True))
+
+
+
 def _slug(text: str) -> str:
     cleaned = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in text).strip("-")
     return (cleaned or "drawing")[:48]
@@ -37,7 +115,13 @@ def _target(out_dir: Path, stem: str) -> Path:
     return candidate
 
 
-def _edges(xyz, direction, min_angle_degrees: float):
+def _edges(xyz, direction, min_angle_degrees: float, *, surfaces=None, objects=None,
+           small_objects=None):
+    """Project triangles and keep the edges a drawing should show.
+
+    A crease between two facets of the same source surface is a tessellation
+    seam, not a design edge, so the surface tags decide what survives.
+    """
     import numpy as np
 
     normals = np.cross(xyz[:, 1] - xyz[:, 0], xyz[:, 2] - xyz[:, 0])
@@ -61,21 +145,30 @@ def _edges(xyz, direction, min_angle_degrees: float):
     uniq, start, counts = np.unique(key, return_index=True, return_counts=True)
 
     keep = np.zeros(len(uniq), dtype=bool)
+    outline = np.zeros(len(uniq), dtype=bool)
     first = face[start]
     single = counts == 1
     keep[single] = facing[first[single]]
+    outline[single] = True
     shared = counts >= 2
     if shared.any():
-        a, b = face[start[shared]], face[start[shared] + 1]
+        slots = np.flatnonzero(shared)
+        a, b = face[start[slots]], face[start[slots] + 1]
         fa, fb = facing[a], facing[b]
         silhouette = fa != fb
         both_front = fa & fb
         cosine = np.abs((normals[a] * normals[b]).sum(axis=1))
         crease = both_front & (cosine < math.cos(math.radians(min_angle_degrees)))
-        keep[shared] = silhouette | crease
+        if surfaces is not None and objects is not None:
+            same_surface = (surfaces[a] == surfaces[b]) & (objects[a] == objects[b])
+            crease &= ~same_surface
+        if small_objects is not None and objects is not None:
+            crease &= ~small_objects[objects[a]]
+        keep[slots] = silhouette | crease
+        outline[slots] = silhouette
 
     ids = uniq[keep]
-    return ids, first_index[corner[start][keep]]
+    return ids, first_index[corner[start][keep]], outline[keep].astype(np.int8)
 
 
 def _depth_buffer(xyz, order, px, py, width, height):
@@ -111,6 +204,120 @@ def _depth_buffer(xyz, order, px, py, width, height):
     return zbuffer, depth
 
 
+def _simplify(points, tolerance):
+    """Ramer-Douglas-Peucker on a polyline, iteratively (no recursion limit)."""
+    import numpy as np
+
+    points = np.asarray(points, dtype=float)
+    if len(points) < 3:
+        return points
+    keep = np.zeros(len(points), dtype=bool)
+    keep[0] = keep[-1] = True
+    stack = [(0, len(points) - 1)]
+    while stack:
+        first, last = stack.pop()
+        if last <= first + 1:
+            continue
+        chunk = points[first + 1:last]
+        a, b = points[first], points[last]
+        span = b - a
+        length = float(np.hypot(*span))
+        if length < 1e-9:
+            distance = np.hypot(*(chunk - a).T)
+        else:
+            distance = np.abs(span[0] * (chunk[:, 1] - a[1])
+                              - span[1] * (chunk[:, 0] - a[0])) / length
+        worst = int(np.argmax(distance))
+        if distance[worst] > tolerance:
+            index = first + 1 + worst
+            keep[index] = True
+            stack.append((first, index))
+            stack.append((index, last))
+    return points[keep]
+
+
+def _chain(starts, ends, tolerance=0.75):
+    """Stitch unit boundary edges into polylines and simplify them.
+
+    The boundary of the visible union is a dense pixel staircase; drawing it as
+    it comes would look like a saw. Chaining turns it into long polylines and
+    the simplification drops the steps that only exist because of the grid.
+    """
+    import numpy as np
+
+    if not len(starts):
+        return []
+    def key(point):
+        return (round(float(point[0]), 2), round(float(point[1]), 2))
+
+    outgoing: dict = {}
+    incoming: dict = {}
+    for index in range(len(starts)):
+        outgoing.setdefault(key(starts[index]), []).append(index)
+        incoming.setdefault(key(ends[index]), []).append(index)
+    used = np.zeros(len(starts), dtype=bool)
+    chains = []
+    for seed in range(len(starts)):
+        if used[seed]:
+            continue
+        used[seed] = True
+        points = [starts[seed], ends[seed]]
+        # walk forward
+        while True:
+            candidates = outgoing.get(key(points[-1]))
+            step = next((i for i in candidates or () if not used[i]), None)
+            if step is None:
+                break
+            used[step] = True
+            points.append(ends[step])
+        # walk backward
+        while True:
+            head = points[0]
+            step = next((i for i in incoming.get(key(head), ()) if not used[i]), None)
+            if step is None:
+                break
+            used[step] = True
+            points.insert(0, starts[step])
+        chains.append(_simplify(np.array(points), tolerance))
+    return [chain for chain in chains if len(chain) >= 2]
+
+
+def _trace_outline(zbuffer, tolerance, min_length=0.0):
+    """Trace the outline of whatever the depth buffer sees.
+
+    A boundary pixel differs from its neighbour either in visibility or in depth
+    by more than the tolerance. Tracing that boundary gives the silhouette of
+    the visible union, so an assembly's internal mechanism stays one shape
+    instead of becoming a thicket of lines at sheet scale.
+    """
+    import numpy as np
+
+    seen = np.isfinite(zbuffer)
+    depth = np.where(seen, zbuffer, 0.0)
+    vertical = (seen[:, :-1] != seen[:, 1:]) | (
+        np.abs(depth[:, :-1] - depth[:, 1:]) > tolerance)
+    vertical &= seen[:, :-1] | seen[:, 1:]
+    horizontal = (seen[:-1, :] != seen[1:, :]) | (
+        np.abs(depth[:-1, :] - depth[1:, :]) > tolerance)
+    horizontal &= seen[:-1, :] | seen[1:, :]
+
+    ys, xs = np.nonzero(vertical)
+    starts = np.stack([xs + 1.0, ys], axis=1)
+    ends = np.stack([xs + 1.0, ys + 1.0], axis=1)
+    ys, xs = np.nonzero(horizontal)
+    starts = np.concatenate([starts, np.stack([xs, ys + 1.0], axis=1)])
+    ends = np.concatenate([ends, np.stack([xs + 1.0, ys + 1.0], axis=1)])
+    chains = _chain(starts, ends)
+    if min_length:
+        kept = []
+        for chain in chains:
+            length = float(np.sum(np.hypot(*np.diff(chain, axis=0).T)))
+            if length >= min_length:
+                kept.append(chain)
+        chains = kept
+    return chains
+
+
 def _visible_runs(starts, ends, depths, zbuffer, tolerance, samples=SAMPLES):
     """Return, per segment, a boolean matrix of samples that are not occluded."""
     import numpy as np
@@ -138,9 +345,14 @@ def write_drawing(model, *, view: str = "front", object_ids: list[str] | None = 
                   layer_path: str | None = None, product: str | None = None,
                   width: int = 1600, height: int = 1200, min_angle: float = 20.0,
                   curve_samples: int = 8, uv_steps: int = 4, out_dir: Path,
-                  clip: dict | None = None) -> dict:
+                  clip: dict | None = None, small_part_mm: float = 20.0,
+                  min_feature_px: float = 1.5, min_object_mm: float = 20.0,
+                  min_part_mm: float = 6.0, mode: str = "outline",
+                  relief_px: float = 2.0, min_chain_px: float = 6.0) -> dict:
     if view not in VIEWS:
         raise ValueError(f"view must be one of {', '.join(VIEWS)}.")
+    if mode not in ("outline", "edges"):
+        raise ValueError('mode must be "outline" or "edges".')
     if not 400 <= width <= 5000 or not 300 <= height <= 5000:
         raise ValueError("width and height must be between 400x300 and 5000x5000 pixels.")
     if product is not None:
@@ -163,23 +375,48 @@ def write_drawing(model, *, view: str = "front", object_ids: list[str] | None = 
         if not len(xyz):
             raise ValueError("clip removed all geometry; nothing to draw.")
     order = camera(view, None, None)
-    ids, segments = _edges(xyz, order["direction"], min_angle)
-
+    spans = [float(np.ptp(xyz[g["first_triangle"]:g["first_triangle"] + g["triangle_count"]]
+                          .reshape(-1, 3), axis=0).max())
+             if g["triangle_count"] else 0.0 for g in mesh["groups"]]
+    small = np.array([span < small_part_mm for span in spans], dtype=bool)
+    surfaces = np.frombuffer(mesh["surfaces"], dtype=np.int32) if mesh.get("surfaces") else None
+    objects = np.frombuffer(mesh["objects"], dtype=np.int32) if mesh.get("objects") else None
+    members = np.frombuffer(mesh["members"], dtype=np.int32) if mesh.get("members") else None
+    if min_part_mm and members is not None and len(mesh.get("member_spans") or ()):
+        part_spans = np.array(mesh["member_spans"], dtype=float)
+        big_part = part_spans[members] >= min_part_mm
+        if big_part.any():
+            xyz = xyz[big_part]
+            surfaces, objects, members = surfaces[big_part], objects[big_part], members[big_part]
+    if min_object_mm and objects is not None:
+        # Fasteners, threaded inserts and LED beads are parts of the design, not
+        # of a drawing: at sheet scale they are a smudge, so they are left out.
+        tiny = np.array([span < min_object_mm for span in spans], dtype=bool)
+        keep_triangles = ~tiny[objects]
+        if not keep_triangles.any():
+            raise ValueError("min_object_mm removed every object; lower it.")
+        xyz = xyz[keep_triangles]
+        surfaces, objects = surfaces[keep_triangles], objects[keep_triangles]
     flat = xyz.reshape(-1, 3)
     u = flat @ np.array(order["right"])
     v = flat @ np.array(order["up"])
     depth = flat @ np.array(order["direction"])
 
-    pad_left, pad_right, pad_top, pad_bottom = 110, 40, 70, 120
+    pad_left, pad_right, pad_top, pad_bottom = 120, 52, 78, 132
     span_u, span_v = float(u.max() - u.min()), float(v.max() - v.min())
     if span_u <= 0 and span_v <= 0:
         raise ValueError("Selection has no extent from this view.")
-    scale = min((width - pad_left - pad_right) / max(span_u, 1e-9),
-                (height - pad_top - pad_bottom) / max(span_v, 1e-9))
+    available_w = max(width - pad_left - pad_right, 1)
+    available_h = max(height - pad_top - pad_bottom, 1)
+    scale = min(available_w / max(span_u, 1e-9), available_h / max(span_v, 1e-9))
+    # Centre the drawing in its box: the padding is for the frame and the
+    # dimensions, not a place to park a narrow view against the left edge.
+    slack_x = (available_w - span_u * scale) / 2.0
+    slack_y = (available_h - span_v * scale) / 2.0
 
     def to_px(values_u, values_v):
-        x = pad_left + (values_u - u.min()) * scale
-        y = height - pad_bottom - (values_v - v.min()) * scale
+        x = pad_left + slack_x + (values_u - u.min()) * scale
+        y = pad_top + slack_y + (v.max() - values_v) * scale
         return x, y
 
     px, py = to_px(u, v)
@@ -188,58 +425,106 @@ def write_drawing(model, *, view: str = "front", object_ids: list[str] | None = 
     # Tolerance is about one pixel of model space: a feature shallower than that
     # cannot be told apart from the surface it sits on at this resolution.
     tolerance = 1.2 / scale
-    starts_2d = np.stack([px[segments[:, 0]], py[segments[:, 0]]], axis=1)
-    ends_2d = np.stack([px[segments[:, 1]], py[segments[:, 1]]], axis=1)
-    keep_seg = np.linalg.norm(ends_2d - starts_2d, axis=1) >= 0.7
-    starts_2d, ends_2d = starts_2d[keep_seg], ends_2d[keep_seg]
-    seg_depth = np.stack([depth[segments[keep_seg, 0]], depth[segments[keep_seg, 1]]], axis=1)
-    hidden = _visible_runs(starts_2d, ends_2d, seg_depth, zbuffer, tolerance)
-    visible = ~hidden
+    candidate_edges = 0
+    if mode == "outline":
+        # The outline of what the eye sees: no reading of a face grid, so the
+        # mechanism inside an assembly cannot become a thicket of lines.
+        chains = _trace_outline(zbuffer, relief_px / scale, min_chain_px)
+        line_count = int(sum(len(chain) - 1 for chain in chains))
+        chain_count = len(chains)
+        outline_path = " ".join(
+            f"M{chain[0][0]:.1f} {chain[0][1]:.1f}"
+            + "".join(f"L{x:.1f} {y:.1f}" for x, y in chain[1:])
+            for chain in chains)
+        crease_path = ""
+    else:
+        ids, segments, kinds = _edges(xyz, order["direction"], min_angle, surfaces=surfaces,
+                                      objects=objects, small_objects=small)
+        candidate_edges = int(len(ids))
+        starts_2d = np.stack([px[segments[:, 0]], py[segments[:, 0]]], axis=1)
+        ends_2d = np.stack([px[segments[:, 1]], py[segments[:, 1]]], axis=1)
+        keep_seg = np.linalg.norm(ends_2d - starts_2d, axis=1) >= 0.7
+        starts_2d, ends_2d = starts_2d[keep_seg], ends_2d[keep_seg]
+        seg_depth = np.stack([depth[segments[keep_seg, 0]], depth[segments[keep_seg, 1]]], axis=1)
+        hidden = _visible_runs(starts_2d, ends_2d, seg_depth, zbuffer, tolerance)
+        visible = ~hidden
 
-    padded = np.zeros((len(visible), SAMPLES + 2), dtype=np.int8)
-    padded[:, 1:-1] = visible
-    edges = np.diff(padded, axis=1)
-    rows, run_starts = np.nonzero(edges == 1)
-    _, run_ends = np.nonzero(edges == -1)
-    ts = np.linspace(0.0, 1.0, SAMPLES)
-    # A run starts at the first visible sample and ends at the last one, so the
-    # closing edge of the mask sits one sample later than the run's end.
-    t0 = ts[run_starts][:, None]
-    t1 = ts[run_ends - 1][:, None]
-    a0 = starts_2d[rows] * (1 - t0) + ends_2d[rows] * t0
-    a1 = starts_2d[rows] * (1 - t1) + ends_2d[rows] * t1
-    lengths = np.linalg.norm(a1 - a0, axis=1)
-    keep_run = lengths >= 0.7
-    paths = [f"M{x0:.1f} {y0:.1f}L{x1:.1f} {y1:.1f}"
-             for x0, y0, x1, y1 in np.concatenate([a0[keep_run], a1[keep_run]], axis=1).round(1)]
-    line_count = len(paths)
+        padded = np.zeros((len(visible), SAMPLES + 2), dtype=np.int8)
+        padded[:, 1:-1] = visible
+        edges = np.diff(padded, axis=1)
+        rows, run_starts = np.nonzero(edges == 1)
+        _, run_ends = np.nonzero(edges == -1)
+        ts = np.linspace(0.0, 1.0, SAMPLES)
+        # A run starts at the first visible sample and ends at the last one, so the
+        # closing edge of the mask sits one sample later than the run's end.
+        t0 = ts[run_starts][:, None]
+        t1 = ts[run_ends - 1][:, None]
+        a0 = starts_2d[rows] * (1 - t0) + ends_2d[rows] * t0
+        a1 = starts_2d[rows] * (1 - t1) + ends_2d[rows] * t1
+        lengths = np.linalg.norm(a1 - a0, axis=1)
+        keep_run = lengths >= max(0.8, min_feature_px)
+        a0, a1 = a0[keep_run], a1[keep_run]
+        run_kind = kinds[keep_seg][rows][keep_run]
+        a0, a1, run_kind = _merge(a0, a1, run_kind)
+        line_count = int(len(a0))
+        chain_count = line_count
+        outline_path = _path(a0[run_kind == 1], a1[run_kind == 1])
+        crease_path = _path(a0[run_kind == 0], a1[run_kind == 0])
 
     label = product or layer_path or "selection"
     units = mesh["units"]
     dimensions = []
+    measured = None
     if view in {"front", "side", "plan"}:
-        dim_u = span_u
-        dim_v = span_v
-        x_left, _ = to_px(u.min(), v.min())
-        _, y_bottom = to_px(u.min(), v.min())
+        try:
+            measured = model.measure(object_ids=object_ids, layer_path=layer_path)
+        except (ValueError, TypeError):
+            measured = None
+    if measured is not None:
+        size = measured["size_xyz"]
+        dim_u, dim_v = {"front": (size[0], size[2]), "plan": (size[0], size[1]),
+                        "side": (size[1], size[2])}[view]
+        x0, y_bottom = to_px(u.min(), v.min())
+        x1, _ = to_px(u.max(), v.min())
         _, y_top = to_px(u.min(), v.max())
-        dimensions.append((x_left, y_bottom + 55, width - pad_right, y_bottom + 55,
-                           f"{dim_u:.1f}"))
-        dimensions.append((x_left - 45, y_bottom, x_left - 45, y_top, f"{dim_v:.1f}"))
+        offset = 52
+        y_dim = y_bottom + offset
+        dimensions.append((x0, y_dim, x1, y_dim, f"{dim_u:.1f}", offset))
+        x_dim = x0 - offset
+        dimensions.append((x_dim, y_bottom, x_dim, y_top, f"{dim_v:.1f}", offset))
 
-    body = "\n".join(paths)
     dim_svg = []
-    for x0, y0, x1, y1, text in dimensions:
+    for x0, y0, x1, y1, text, offset in dimensions:
+        # Extension lines run from the geometry to just past the dimension line,
+        # so a reader can see which two faces the number belongs to.
+        if abs(y1 - y0) < 1:
+            for x in (x0, x1):
+                dim_svg.append(f'<line x1="{x:.1f}" y1="{y0 - offset + 6:.1f}" '
+                               f'x2="{x:.1f}" y2="{y0 + 6:.1f}"/>')
+            dim_svg.append(f'<text x="{(x0 + x1) / 2:.1f}" y="{y0 - 9:.1f}" '
+                           f'text-anchor="middle" stroke="none">{text}</text>')
+        else:
+            for y in (y0, y1):
+                dim_svg.append(f'<line x1="{x0 - offset + 6:.1f}" y1="{y:.1f}" '
+                               f'x2="{x0 + 6:.1f}" y2="{y:.1f}"/>')
+            dim_svg.append(f'<text x="{x0 - 9:.1f}" y="{(y0 + y1) / 2:.1f}" '
+                           f'text-anchor="end" stroke="none">{text}</text>')
         dim_svg.append(f'<line x1="{x0:.1f}" y1="{y0:.1f}" x2="{x1:.1f}" y2="{y1:.1f}"/>')
         for x, y in ((x0, y0), (x1, y1)):
-            dim_svg.append(f'<line x1="{x - 4:.1f}" y1="{y - 4:.1f}" '
-                           f'x2="{x + 4:.1f}" y2="{y + 4:.1f}"/>')
-        if abs(y1 - y0) < 1:
-            dim_svg.append(f'<text x="{(x0 + x1) / 2:.1f}" y="{y0 - 8:.1f}" '
-                           f'text-anchor="middle">{text}</text>')
-        else:
-            dim_svg.append(f'<text x="{x0 - 10:.1f}" y="{(y0 + y1) / 2:.1f}" '
-                           f'text-anchor="end">{text}</text>')
+            dim_svg.append(f'<line x1="{x - 5:.1f}" y1="{y - 5:.1f}" '
+                           f'x2="{x + 5:.1f}" y2="{y + 5:.1f}"/>')
+
+    bar_mm = 100.0
+    bar_px = bar_mm * scale
+    bar_y = height - 62.0
+    bar_x = pad_left - 60
+    scale_svg = (f'<line x1="{bar_x:.1f}" y1="{bar_y:.1f}" x2="{bar_x + bar_px:.1f}" '
+                 f'y2="{bar_y:.1f}"/><line x1="{bar_x:.1f}" y1="{bar_y - 6:.1f}" '
+                 f'x2="{bar_x:.1f}" y2="{bar_y + 6:.1f}"/>'
+                 f'<line x1="{bar_x + bar_px:.1f}" y1="{bar_y - 6:.1f}" '
+                 f'x2="{bar_x + bar_px:.1f}" y2="{bar_y + 6:.1f}"/>'
+                 f'<text x="{bar_x:.1f}" y="{bar_y + 24:.1f}" stroke="none">'
+                 f'{bar_mm:.0f} mm</text>')
 
     title = CAPTION.format(name="drawing", view=view, units=units)
     caption = (f"{title} - {mesh['triangle_count']} triangles, {line_count} visible "
@@ -247,9 +532,11 @@ def write_drawing(model, *, view: str = "front", object_ids: list[str] | None = 
     svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" \
 viewBox="0 0 {width} {height}">
 <rect width="{width}" height="{height}" fill="#ffffff"/>
-<path fill="none" stroke="#1f2933" stroke-width="0.9" stroke-linecap="round"
- d="{body}"/>
-<g fill="none" stroke="#2f6bb3" stroke-width="0.9">{''.join(dim_svg)}</g>
+<g fill="none" stroke="#1f2933" stroke-linecap="round">
+<path class="edge outline" stroke-width="1.1" d="{outline_path}"/>
+<path class="edge crease" stroke-width="0.55" d="{crease_path}"/>
+</g>
+<g fill="none" stroke="#2f6bb3" stroke-width="0.9">{''.join(dim_svg)}{scale_svg}</g>
 <g fill="#2f6bb3" font-family="Hiragino Sans GB, PingFang SC, sans-serif" font-size="20">
 <text x="{width / 2:.0f}" y="46" text-anchor="middle">{label} - {view}</text>
 </g>
@@ -267,10 +554,13 @@ viewBox="0 0 {width} {height}">
         model.path.parent) else target
     return {"output": output.as_posix(), "format": "svg", "bytes": target.stat().st_size,
             "view": order, "width": width, "height": height,
-            "triangle_count": mesh["triangle_count"], "edge_count": int(len(ids)),
-            "visible_segments": line_count, "units": units,
+            "triangle_count": mesh["triangle_count"], "edge_count": int(candidate_edges),
+            "visible_segments": line_count, "chain_count": chain_count, "units": units,
             "bbox": mesh["bbox"], "dimensions": [d[4] for d in dimensions],
-            "method": "orthographic_edges_with_depth_sampled_hidden_line_removal",
+            "scale_mm_per_px": round(1.0 / scale, 4),
+            "method": ("orthographic_outline_traced_from_the_depth_buffer"
+                       if mode == "outline" else
+                       "orthographic_edges_with_depth_sampled_hidden_line_removal"),
             "caveats": [*mesh["caveats"], UNCERTAIN],
             "note": "Line art and dimensions describe model geometry; they are not a "
                     "verified specification, and no tolerances or fits are implied."}
