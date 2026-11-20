@@ -67,8 +67,13 @@ uv run 3dm2kb --root /absolute/model/directory config > .mcp.json
 | `search_model` | 搜索对象、图层、块定义、渲染材质或文档属性 |
 | `get_object_details` | 读取 1–100 个指定对象的属性、块变换、分组和材质引用 |
 | `extract_annotations` | 提取文本、尺寸标注、引线、TextDot、文档备注及对象 User Text |
+| `list_products` | 按图层根把已放置对象归成产品，给出包围尺寸、对象数与块实例数 |
+| `spec_facts` | 为单个产品或选择生成可引用的结论：包围尺寸、桌板、桌板下净空、预埋孔标注、部件构成、原始标注 |
 | `measure_geometry` | 测量指定对象/图层的 XYZ 包围尺寸，或两个输入坐标之间的距离；支持单位换算 |
 | `export_knowledge` | 分页返回 JSON、JSONL 或 Markdown 知识片段，供 KB 接入层写入 |
+| `render_view` | 输出产品/图层/对象选择的轴测或正投影 PNG（`iso`、`front`、`side`、`plan`） |
+| `export_mesh` | 输出同一选择的网格：STL（Z 轴向上、模型单位）或 GLB（Y 轴向上） |
+| `export_drawing` | 输出 SVG 线框图，含隐藏线消除、两个总尺寸和说明文字 |
 | `close_model` | 释放模型内存，不修改原文件 |
 
 分页默认 20 条，`limit` 范围 1–100。持续传入返回的 `next_offset`，直到它为 `null`。空查询可列出实体。`layer_path` 使用完整图层路径，精确匹配该图层及其子图层；`geometry_type` 使用文件返回的类型名，例如 `Brep`、`InstanceReference`、`DimLinear`。

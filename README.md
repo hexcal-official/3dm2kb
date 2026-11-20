@@ -8,10 +8,12 @@ A local [Model Context Protocol](https://modelcontextprotocol.io/) server for Rh
 
 ## Features
 
-- **Local MCP server**: nine tools, workflow resources, and a product-question prompt over stdio.
+- **Local MCP server**: fourteen tools, workflow resources, and a product-question prompt over stdio.
 - **CAD search**: inspect objects, layers, block definitions, annotations, and properties without Rhino.
 - **Traceable evidence**: retain file, object, layer, and unit references; distinguish source text, model structure, and geometry calculations.
 - **Knowledge export**: retrieve paginated chunks through MCP or export JSON, JSONL, and Markdown with the CLI.
+- **Products and facts**: group placed objects into layer-root assemblies, then derive citable facts (envelope, panel, clearance, insert callouts) with provenance instead of leaving the agent to reason over raw bounds.
+- **Images and drawings**: tessellate placed geometry to PNG renders, SVG line drawings, and STL/GLB meshes; every export is a new file and states that it shows model geometry, not a released specification.
 - **Read-only access**: restrict reads to a configured root, enforce paths after resolving symlinks, and leave source CAD untouched. No model uploads or external file reference traversal.
 
 Current version: `0.1.0`. Transport: local stdio.
@@ -71,8 +73,13 @@ Model IDs are valid only for the current server process. Up to two models can re
 | `search_model` | Search objects, layers, block definitions, render materials, or document properties |
 | `get_object_details` | Inspect 1–100 object IDs, including properties, block transforms, groups, and material references |
 | `extract_annotations` | Extract text, dimensions, leaders, TextDots, document notes, and object User Text |
+| `list_products` | Group placed objects into layer-root assemblies with envelopes, object counts, and block instance counts |
+| `spec_facts` | Derive citable facts for one product or selection: envelope, panel, clearance below the panel, insert callouts, components, verbatim callouts |
 | `measure_geometry` | Compute XYZ bounds for selected objects or layers, or distance between two input coordinates, with unit conversion |
 | `export_knowledge` | Return paginated JSON, JSONL, or Markdown knowledge chunks for a KB ingestion layer |
+| `render_view` | Write an orthographic PNG (`iso`, `front`, `side`, `plan`) of a product, layer, or object selection |
+| `export_mesh` | Write an STL (Z-up, model units) or GLB (Y-up) mesh of the same selections |
+| `export_drawing` | Write an SVG line drawing with hidden-line removal, two overall dimensions, and a caption |
 | `close_model` | Release a loaded model without modifying the source file |
 
 Paginated responses default to 20 items; `limit` accepts 1–100. Continue with the returned `next_offset` until it is `null`. Empty queries list entities. A full `layer_path` matches that layer and its descendants. Use geometry type names returned by the file, such as `Brep`, `InstanceReference`, or `DimLinear`.
