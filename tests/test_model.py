@@ -29,6 +29,7 @@ def test_search_details_annotations_and_hidden_parent(cad):
     assert details["block"]["resolved"] is True
     note = model.annotations(query="设计说明")["items"][0]
     assert note["source"]["object_id"] == cad["note_id"]
+    assert note["location"] == [0.0, 0.0, 0.0]
     assert model.annotations(query="finish_note")["total"] > 0
     json.dumps(model.details(list(model.objects)), allow_nan=False)
 

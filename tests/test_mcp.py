@@ -18,7 +18,7 @@ async def exercise(root, path):
         tools = await session.list_tools()
         assert {t.name for t in tools.tools} == {
             "list_models", "open_model", "get_model_summary", "list_products",
-            "spec_facts", "search_model",
+            "spec_facts", "compare_geometry", "draft_kb_card", "search_model",
             "get_object_details",
             "extract_annotations", "measure_geometry", "render_view", "export_mesh",
             "export_drawing", "export_sheet", "export_knowledge", "close_model"}
@@ -59,6 +59,21 @@ async def exercise(root, path):
                            product=grouped["products"]["items"][0]["product"])
         assert drawn["output"].endswith(".svg")
         assert (path.parent / drawn["output"]).is_file()
+        sheet = await call("export_sheet", model_id=mid, width=1200, height=900,
+                           product=grouped["products"]["items"][0]["product"])
+        assert sheet["output"].endswith(".svg")
+        assert (path.parent / sheet["output"]).is_file()
+        prod_items = [item["product"] for item in grouped["products"]["items"]
+                      if item["object_count"] > item["hidden_object_count"]
+                      and "error" not in item.get("envelope", {})]
+        other_prod = prod_items[1] if len(prod_items) > 1 else prod_items[0]
+        compared = await call("compare_geometry", model_id=mid,
+                              product_a=prod_items[0], product_b=other_prod)
+        assert "gap_xyz" in compared and "min_bbox_distance" in compared
+        card = await call("draft_kb_card", model_id=mid, product=prod_items[0],
+                          artifact_paths=[rendered["output"], sheet["output"]])
+        assert card["review_status"] == "cad_derived_pending_review"
+        assert card["section_count"] >= 4
         annotations = await call("extract_annotations", model_id=mid, limit=2)
         assert annotations["total"] > 0
         measured = await call("measure_geometry", model_id=mid, point_a=[0, 0, 0], point_b=[3, 4, 0])

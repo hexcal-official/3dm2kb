@@ -1,4 +1,4 @@
-"""Product grouping and deterministic fact derivation from placed geometry.
+"""Product grouping, deterministic fact derivation and spatial comparison.
 
 A group is a layer-root convention of the file author, not a bill of materials.
 Every derived fact keeps its method and evidence kind so an agent can quote it
@@ -7,6 +7,7 @@ with provenance and so a wrong derivation cannot masquerade as a specification.
 
 from __future__ import annotations
 
+import math
 import re
 from collections import Counter, defaultdict
 from typing import Any
@@ -26,13 +27,32 @@ UNKNOWNS = [
 ]
 
 INSERT_PATTERN = re.compile(r"预埋\s*(\d+)\s*[x×X*]\s*(M\d+(?:\.\d+)?)", re.IGNORECASE)
+EN_INSERT_COUNT_FIRST = re.compile(
+    r"\b(\d+)\s*[x×X*]\s*(M\d+(?:\.\d+)?)\s*(?:threaded\s+)?(?:insert|nut|hole|thread|screw|bolt)s?\b",
+    re.IGNORECASE,
+)
+EN_INSERT_THREAD_FIRST = re.compile(
+    r"\b(M\d+(?:\.\d+)?)\s*[x×X*]\s*(\d+)\s*(?:threaded\s+)?(?:insert|nut|hole|thread|screw|bolt)s?\b",
+    re.IGNORECASE,
+)
 DEPTH_PATTERN = re.compile(r"(?:挖孔深度|钻孔深度|drill\s+depth)[^0-9]{0,10}(\d+(?:\.\d+)?)", re.IGNORECASE)
 DIMENSION_PATTERN = re.compile(r"^[-+]?\d+(?:\.\d+)?$")
 DECLARED_PATTERN = re.compile(r"(M\d+(?:\.\d+)?)[^。\n]{0,14}?共\s*(\d+)\s*个")
+RADIUS_PATTERN = re.compile(
+    r"(?:倒角|圆角|fillet|chamfer|radius|corner)[^0-9A-Za-z]{0,10}?(R\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
 
 
 def root_of(layer_path: str) -> str:
     return layer_path.split("::", 1)[0]
+
+
+def _extract_inserts(text: str) -> list[tuple[str, int]]:
+    items = [(thread.upper(), int(count)) for count, thread in INSERT_PATTERN.findall(text)]
+    items.extend((thread.upper(), int(count)) for count, thread in EN_INSERT_COUNT_FIRST.findall(text))
+    items.extend((thread.upper(), int(count)) for thread, count in EN_INSERT_THREAD_FIRST.findall(text))
+    return items
 
 
 def resolve(model: Model, *, product: str | None = None, layer_path: str | None = None,
@@ -74,6 +94,24 @@ def products(model: Model, include_hidden: bool = True, offset: int = 0, limit: 
     rows = []
     for name, records in groups.items():
         blocks = Counter(r["block"]["name"] or "unnamed" for r in records if "block" in r)
+        sub_stats: dict[str, dict[str, int]] = {}
+        for rec in records:
+            parts = rec["layer_path"].split("::")
+            if len(parts) < 2:
+                continue
+            sub = f"{parts[0]}::{parts[1]}"
+            slot = sub_stats.setdefault(sub, {"object_count": 0, "visible_object_count": 0,
+                                              "hidden_object_count": 0})
+            slot["object_count"] += 1
+            if rec["visible"]:
+                slot["visible_object_count"] += 1
+            else:
+                slot["hidden_object_count"] += 1
+        sublayers = [
+            {"layer_path": sub, **counts}
+            for sub, counts in sorted(sub_stats.items(),
+                                      key=lambda item: (-item[1]["object_count"], item[0]))
+        ]
         row: dict[str, Any] = {
             "product": name,
             "object_count": len(records),
@@ -82,6 +120,8 @@ def products(model: Model, include_hidden: bool = True, offset: int = 0, limit: 
             "block_instance_count": sum(blocks.values()),
             "text_object_count": sum(bool(r["text"]) for r in records),
             "hidden_object_count": sum(not r["visible"] for r in records),
+            "sublayer_count": len(sublayers),
+            "sublayers": sublayers[:20],
             "source": model.source(layer_path=name),
         }
         try:
@@ -99,7 +139,8 @@ def products(model: Model, include_hidden: bool = True, offset: int = 0, limit: 
     rows.sort(key=lambda r: (-r["object_count"], r["product"]))
     return {"source": model.source(), "units": model.units, "grouping": GROUPING_NOTE,
             "product_count": len(rows), "products": page(rows, offset, limit),
-            "next_steps": ["spec_facts(product=...) for derived dimensions and callouts",
+            "next_steps": ["spec_facts(product=...) for derived dimensions, sublayers and callouts",
+                           "compare_geometry(...) to check spacing or overlap between selections",
                            "measure_geometry(layer_path=product) for a filterable envelope"]}
 
 
@@ -113,7 +154,7 @@ def _panel(box: dict, min_width: float) -> bool:
     plan = max(size[0], size[1])
     if plan <= 0 or min(size[0], size[1]) <= 0 or size[2] <= 0:
         return False
-    return (plan >= min_width and min(size[0], size[1]) >= 0.35 * plan
+    return (plan >= min_width and min(size[0], size[1]) >= 0.20 * plan
             and size[2] <= 0.2 * plan)
 
 
@@ -196,21 +237,66 @@ def facts(model: Model, *, product: str | None = None, layer_path: str | None = 
             limitations="The datum is the lowest placed geometry, which is not necessarily the floor, "
                         "so this is not automatically floor-to-underside clearance.")
 
+    # Sub-assembly breakdown by child layer path (using already-computed per-object boxes).
+    sub_groups: dict[str, list[dict]] = defaultdict(list)
+    sel_layer = selection["layer_path"]
+    prefix = f"{sel_layer}::" if sel_layer else None
+    for record in records:
+        lp = record["layer_path"]
+        if prefix is not None:
+            if lp.startswith(prefix):
+                child = f"{sel_layer}::{lp[len(prefix):].split('::', 1)[0]}"
+                sub_groups[child].append(record)
+        else:
+            sub_groups[lp].append(record)
+    if len(sub_groups) >= 2 or (prefix is not None and len(sub_groups) >= 1 and len(sub_groups) < len(records)):
+        sub_rows = []
+        for sub_path, sub_records in sorted(sub_groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:15]:
+            sub_boxes = [boxes[r["object_id"]] for r in sub_records if r["object_id"] in boxes]
+            sub_entry: dict[str, Any] = {
+                "layer_path": sub_path,
+                "object_count": len(sub_records),
+                "visible_count": sum(1 for r in sub_records if r["visible"]),
+                "hidden_count": sum(1 for r in sub_records if not r["visible"]),
+            }
+            if sub_boxes:
+                lo_s = [min(b["min"][i] for b in sub_boxes) for i in range(3)]
+                hi_s = [max(b["max"][i] for b in sub_boxes) for i in range(3)]
+                sub_entry["size_xyz"] = [round(hi_s[i] - lo_s[i], 1) for i in range(3)]
+                sub_entry["units"] = model.units
+            sub_rows.append(sub_entry)
+        summary_list = ", ".join(f"{r['layer_path']} ({r['object_count']})" for r in sub_rows[:6])
+        add("structure.sublayers",
+            f"The selection spans {len(sub_groups)} sublayers, led by {summary_list}.",
+            sub_rows,
+            method="layer_subtree_object_and_bounds_summary",
+            evidence_kind="model_structure",
+            source=origin,
+            limitations="Sublayers reflect how the CAD author organised the file, not a certified BOM.")
+
     annotations = _annotations(model, set(selection["object_ids"]))
     inserts: dict[tuple[str, str], dict] = {}
+    features: dict[str, dict] = {}
     for row in annotations:
         text = str(row.get("value") or "")
         depth = DEPTH_PATTERN.search(text)
-        for count, thread in INSERT_PATTERN.findall(text):
-            key = (thread.upper(), depth.group(1) if depth else "")
-            entry = inserts.setdefault(key, {"thread": thread.upper(), "declared_count": 0,
+        for thread, count in _extract_inserts(text):
+            key = (thread, depth.group(1) if depth else "")
+            entry = inserts.setdefault(key, {"thread": thread, "declared_count": 0,
                                              "drill_depth": None, "units": model.units,
                                              "texts": []})
-            entry["declared_count"] += int(count)
+            entry["declared_count"] += count
             if depth:
                 entry["drill_depth"] = float(depth.group(1))
             if text not in entry["texts"]:
                 entry["texts"].append(text)
+        for code in RADIUS_PATTERN.findall(text):
+            norm_code = code.upper()
+            fentry = features.setdefault(norm_code, {"feature": "corner_or_fillet_radius",
+                                                    "code": norm_code, "texts": []})
+            if text not in fentry["texts"]:
+                fentry["texts"].append(text)
+
     for entry in inserts.values():
         depth = (f" with a suggested drill depth of {entry['drill_depth']} {model.units}"
                  if entry["drill_depth"] else "")
@@ -221,7 +307,14 @@ def facts(model: Model, *, product: str | None = None, layer_path: str | None = 
             limitations="The count is the annotation's own claim, not an audited hole count; "
                         "geometry may contain more or fewer holes.")
 
-    elsewhere = _inserts_elsewhere(model, set(selection["object_ids"]))
+    for fentry in features.values():
+        add("spec.callout_feature",
+            f"Annotation declares corner/fillet feature {fentry['code']}.",
+            fentry, method="regex_over_annotation_text", evidence_kind="source_text",
+            source=origin,
+            limitations="Declared in stored annotation text; geometry and tolerances are not audited.")
+
+    elsewhere, feature_elsewhere = _callouts_elsewhere(model, set(selection["object_ids"]))
 
     components = Counter(r["block"]["name"] or "unnamed" for r in records if "block" in r)
     if components:
@@ -245,15 +338,114 @@ def facts(model: Model, *, product: str | None = None, layer_path: str | None = 
             limitations="Stored text is preserved as written, including typos and unresolved "
                         "fields; it is not a computed measurement.")
 
-    return {"source": model.source(), "units": model.units,
-            "selection": {"label": selection["label"], "level": selection["level"],
-                          "layer_path": selection["layer_path"],
-                          "object_count": len(selection["object_ids"])},
-            "facts": rows, "fact_count": len(rows),
-            "callouts_declared_elsewhere": elsewhere, "unknowns": UNKNOWNS,
-            "note": "Each fact carries a method and evidence kind. Geometry facts describe this "
-                    "design file; source_text facts repeat what the file declares. Neither is a "
-                    "shipping specification."}
+    garbled_ids = [
+        r["object_id"] for r in records
+        if "\ufffd" in r["name"] or "\ufffd" in r["layer_path"]
+        or ("\ufffd" in (r.get("block", {}).get("name") or ""))
+    ]
+    encoding_warnings: list[str] = []
+    if garbled_ids:
+        msg = (f"{len(garbled_ids)} objects have names containing replacement characters (U+FFFD) "
+               "from source text encoding; describe them by geometry/layer instead of quoting garbled text.")
+        encoding_warnings.append(msg)
+        add("structure.encoding_notice", msg,
+            {"affected_object_count": len(garbled_ids), "sample_object_ids": garbled_ids[:10]},
+            method="replacement_char_scan", evidence_kind="model_structure", source=origin,
+            limitations="Source text encoding could not be decoded cleanly; never quote corrupted strings to customers.")
+
+    out: dict[str, Any] = {
+        "source": model.source(), "units": model.units,
+        "selection": {"label": selection["label"], "level": selection["level"],
+                      "layer_path": selection["layer_path"],
+                      "object_count": len(selection["object_ids"])},
+        "facts": rows, "fact_count": len(rows),
+        "callouts_declared_elsewhere": elsewhere, "unknowns": UNKNOWNS,
+        "note": "Each fact carries a method and evidence kind. Geometry facts describe this "
+                "design file; source_text facts repeat what the file declares. Neither is a "
+                "shipping specification.",
+    }
+    if feature_elsewhere:
+        out["feature_callouts_declared_elsewhere"] = feature_elsewhere
+    if encoding_warnings:
+        out["encoding_warnings"] = encoding_warnings
+    return out
+
+
+def compare(
+    model: Model,
+    *,
+    product_a: str | None = None,
+    layer_path_a: str | None = None,
+    object_ids_a: list[str] | None = None,
+    product_b: str | None = None,
+    layer_path_b: str | None = None,
+    object_ids_b: list[str] | None = None,
+    include_hidden: bool = False,
+    output_units: str | None = None,
+) -> dict:
+    """Compare spatial bounds, clearances and AABB overlap between two selections."""
+    sel_a = resolve(model, product=product_a, layer_path=layer_path_a,
+                    object_ids=object_ids_a, include_hidden=include_hidden)
+    sel_b = resolve(model, product=product_b, layer_path=layer_path_b,
+                    object_ids=object_ids_b, include_hidden=include_hidden)
+    ma = (model.measure(layer_path=sel_a["layer_path"], include_hidden=include_hidden, output_units=output_units)
+          if sel_a["layer_path"]
+          else model.measure(object_ids=sel_a["object_ids"], include_hidden=include_hidden, output_units=output_units))
+    mb = (model.measure(layer_path=sel_b["layer_path"], include_hidden=include_hidden, output_units=output_units)
+          if sel_b["layer_path"]
+          else model.measure(object_ids=sel_b["object_ids"], include_hidden=include_hidden, output_units=output_units))
+
+    a_min, a_max = ma["min"], ma["max"]
+    b_min, b_max = mb["min"], mb["max"]
+    gap_xyz: list[float] = []
+    for i in range(3):
+        sep = max(a_min[i] - b_max[i], b_min[i] - a_max[i])
+        if sep > 0:
+            gap_xyz.append(sep)
+        else:
+            ovl = min(a_max[i] - b_min[i], b_max[i] - a_min[i])
+            gap_xyz.append(-ovl)
+
+    min_bbox_distance = math.sqrt(sum(max(g, 0.0) ** 2 for g in gap_xyz))
+    center_offset_xyz = [
+        round((b_min[i] + b_max[i]) / 2.0 - (a_min[i] + a_max[i]) / 2.0, 3)
+        for i in range(3)
+    ]
+    axes = ("X", "Y", "Z")
+    separated_axes = [axes[i] for i in range(3) if gap_xyz[i] > 0]
+    overlapping_axes = [axes[i] for i in range(3) if gap_xyz[i] <= 0]
+
+    return {
+        "source": model.source(),
+        "evidence_kind": "geometry_computation",
+        "method": "axis_aligned_bounding_box_comparison",
+        "model_units": model.units,
+        "output_units": ma["output_units"],
+        "unit_scale": ma["unit_scale"],
+        "selection_a": {
+            "label": sel_a["label"], "level": sel_a["level"],
+            "min": [round(v, 3) for v in a_min], "max": [round(v, 3) for v in a_max],
+            "size_xyz": [round(v, 3) for v in ma["size_xyz"]],
+            "complete": ma["complete"],
+        },
+        "selection_b": {
+            "label": sel_b["label"], "level": sel_b["level"],
+            "min": [round(v, 3) for v in b_min], "max": [round(v, 3) for v in b_max],
+            "size_xyz": [round(v, 3) for v in mb["size_xyz"]],
+            "complete": mb["complete"],
+        },
+        "gap_xyz": [round(g, 3) for g in gap_xyz],
+        "min_bbox_distance": round(min_bbox_distance, 3),
+        "center_offset_xyz": center_offset_xyz,
+        "bboxes_overlap": len(overlapping_axes) == 3,
+        "separated_axes": separated_axes,
+        "overlapping_axes": overlapping_axes,
+        "limitations": [
+            "Comparison uses axis-aligned bounding boxes (AABBs), not exact surface-to-surface clearance.",
+            "Negative gap_xyz indicates AABB overlap along that axis; bboxes_overlap=True does not prove solid collision for L-shaped, curved, or hollow parts.",
+            "Results reflect one pose of the CAD file and are not verified assembly tolerances.",
+        ],
+    }
 
 
 def _annotations(model: Model, wanted: set[str]) -> list[dict]:
@@ -267,15 +459,10 @@ def _annotations(model: Model, wanted: set[str]) -> list[dict]:
         offset = chunk["next_offset"]
 
 
-def _inserts_elsewhere(model: Model, exclude: set[str]) -> list[dict]:
-    """Insert callouts stored outside the selection, attributed to their owner.
-
-    In the surveyed file the machining notes live inside the tabletop variant
-    block definitions, so a placed-object selection never sees them. They are
-    reported as declared elsewhere, per block definition or layer root, and the
-    same note stored twice in one definition is counted once.
-    """
+def _callouts_elsewhere(model: Model, exclude: set[str]) -> tuple[list[dict], list[dict]]:
+    """Insert and feature callouts stored outside the selection, attributed to their owner."""
     groups: dict[tuple, dict] = {}
+    feature_groups: dict[tuple, dict] = {}
     offset = 0
     while True:
         chunk = model.annotations(offset=offset, limit=100)
@@ -287,12 +474,12 @@ def _inserts_elsewhere(model: Model, exclude: set[str]) -> list[dict]:
             text = str(row.get("value") or "").strip()
             if not text:
                 continue
-            explicit = [(t.upper(), int(c)) for c, t in INSERT_PATTERN.findall(text)]
+            explicit = _extract_inserts(text)
             declared = [(t.upper(), int(c)) for t, c in DECLARED_PATTERN.findall(text)]
-            if not explicit and not declared:
+            radii = [code.upper() for code in RADIUS_PATTERN.findall(text)]
+            if not explicit and not declared and not radii:
                 continue
-            # Attribute to the innermost definition: a nested instance's callouts belong
-            # to the definition that stores them, not to every definition above it.
+
             owners = [d for d in source.get("definition_ids", []) if d in model.definitions]
             if owners:
                 kind, label = "block_definition", model.definitions[owners[-1]].Name
@@ -303,22 +490,31 @@ def _inserts_elsewhere(model: Model, exclude: set[str]) -> list[dict]:
                 label = root_of(source.get("layer_path") or "")
                 key = ("layer_root", label)
                 source_ref = model.source(layer_path=label)
-            entry = groups.setdefault(key, {"group_kind": kind, "group": label,
-                                            "by_text": {}, "seen": set(), "drill_depth": None,
-                                            "units": model.units, "source": source_ref})
-            if text in entry["seen"]:
-                continue  # the same note stored twice in one definition
-            entry["seen"].add(text)
-            depth = DEPTH_PATTERN.search(text)
-            if depth:
-                entry["drill_depth"] = float(depth.group(1))
-            per_thread = entry["by_text"].setdefault(text, {})
-            for thread, count in explicit:
-                slot = per_thread.setdefault(thread, [0, 0])
-                slot[0] += count
-            for thread, count in declared:
-                slot = per_thread.setdefault(thread, [0, 0])
-                slot[1] = max(slot[1], count)
+
+            if explicit or declared:
+                entry = groups.setdefault(key, {"group_kind": kind, "group": label,
+                                                "by_text": {}, "seen": set(), "drill_depth": None,
+                                                "units": model.units, "source": source_ref})
+                if text not in entry["seen"]:
+                    entry["seen"].add(text)
+                    depth = DEPTH_PATTERN.search(text)
+                    if depth:
+                        entry["drill_depth"] = float(depth.group(1))
+                    per_thread = entry["by_text"].setdefault(text, {})
+                    for thread, count in explicit:
+                        slot = per_thread.setdefault(thread, [0, 0])
+                        slot[0] += count
+                    for thread, count in declared:
+                        slot = per_thread.setdefault(thread, [0, 0])
+                        slot[1] = max(slot[1], count)
+
+            if radii:
+                fentry = feature_groups.setdefault(key, {"group_kind": kind, "group": label,
+                                                        "codes": set(), "texts": [], "source": source_ref})
+                for code in radii:
+                    fentry["codes"].add(code)
+                if text not in fentry["texts"]:
+                    fentry["texts"].append(text)
         if chunk["next_offset"] is None:
             break
         offset = chunk["next_offset"]
@@ -329,8 +525,6 @@ def _inserts_elsewhere(model: Model, exclude: set[str]) -> list[dict]:
         for thread in threads:
             itemised = sum(per_text[thread][0] for per_text in entry["by_text"].values()
                            if thread in per_text)
-            # "预埋22xM5" and "其余预埋孔均为M5，共22个" describe one population: take the
-            # larger of the itemised sum and the declared total instead of adding both.
             declared_total = max((per_text[thread][1] for per_text in entry["by_text"].values()
                                   if thread in per_text), default=0)
             rows.append({
@@ -340,4 +534,18 @@ def _inserts_elsewhere(model: Model, exclude: set[str]) -> list[dict]:
                 "texts": list(entry["by_text"]), "source": entry["source"],
                 "limitation": "Declared beyond this selection; ownership is the stated block "
                               "definition or layer, so confirm it applies to the product asked about."})
-    return sorted(rows, key=lambda r: (r["group"], r["thread"]))
+
+    feat_rows = [
+        {
+            "group_kind": f["group_kind"], "group": f["group"],
+            "feature": "corner_or_fillet_radius", "codes": sorted(f["codes"]),
+            "texts": f["texts"], "source": f["source"],
+            "limitation": "Declared beyond this selection; ownership is the stated block "
+                          "definition or layer, so confirm it applies to the product asked about.",
+        }
+        for f in feature_groups.values()
+    ]
+    return (
+        sorted(rows, key=lambda r: (r["group"], r["thread"])),
+        sorted(feat_rows, key=lambda r: r["group"]),
+    )

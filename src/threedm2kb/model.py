@@ -127,10 +127,13 @@ class Model:
             "notes_excerpt": self.notes[:2000], "notes_truncated": len(self.notes) > 2000,
             "layer_sample": [self.layer_path(i) for i in list(self.layers)[:20]],
             "warnings": list(WARNINGS),
-            "next_steps": ["search_model(entity_type='layers') to page through layers",
-                           "extract_annotations to read text and user strings",
-                           "search_model then get_object_details/measure_geometry for a specific part",
-                           "export_knowledge, following next_offset until null, to build a KB"],
+            "next_steps": [
+                "list_products to see layer-root assemblies, envelopes and sublayers",
+                "spec_facts(product=...) for derived dimensions, callouts and limitations",
+                "search_model(entity_type='layers') or extract_annotations to inspect details",
+                "compare_geometry to check clearance or overlap between two selections",
+                "draft_kb_card to build a read-only KB-ready product card with provenance",
+            ],
         }
         if self.units in {"None", "Unset", "CustomUnits"}:
             result["warnings"].append("Units are not a standard length unit; do not assume millimeters.")
@@ -234,8 +237,29 @@ class Model:
             context = {"source": source, "visible": r["visible"],
                        "coordinate_space": "definition_local" if r["is_definition_geometry"] else r["space"]}
             if r["text"]:
-                rows.append({"kind": "annotation", "geometry_type": r["geometry_type"],
-                             "value": r["text"], **context})
+                item: dict[str, Any] = {"kind": "annotation", "geometry_type": r["geometry_type"],
+                                        "value": r["text"], **context}
+                obj = self.objects.get(r["object_id"])
+                if obj is not None:
+                    g = obj.Geometry
+                    loc: list[float] | None = None
+                    if isinstance(g, rhino.TextDot):
+                        pt = g.Point
+                        loc = [round(pt.X, 3), round(pt.Y, 3), round(pt.Z, 3)]
+                    elif isinstance(g, rhino.AnnotationBase):
+                        try:
+                            origin = g.Plane.Origin
+                            loc = [round(origin.X, 3), round(origin.Y, 3), round(origin.Z, 3)]
+                        except (AttributeError, TypeError, ValueError):
+                            loc = None
+                    if loc is not None and all(math.isfinite(v) for v in loc):
+                        item["location"] = loc
+                    fields_text = getattr(g, "PlainTextWithFields", None)
+                    if isinstance(fields_text, str) and "%<" in fields_text and (
+                        fields_text != r["text"] or "%<" in r["text"]
+                    ):
+                        item["has_unresolved_fields"] = True
+                rows.append(item)
             for field in ["user_strings", "geometry_user_strings"]:
                 for k, v in r[field].items():
                     rows.append({"kind": field, "key": k, "value": v, **context})
