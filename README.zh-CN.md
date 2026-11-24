@@ -8,11 +8,13 @@
 
 ## 能力概览
 
-- **本地 MCP 服务**：通过 stdio 提供 9 个工具、工作流资源和产品问题 prompt。
-- **CAD 检索**：查询对象、图层、块定义、文字标注和属性，无需安装 Rhino。
+- **本地 MCP 服务**：通过 stdio 提供 17 个工具、工作流资源和产品问题 prompt。
+- **CAD 检索**：查询对象、图层、块定义、文字标注（含可用空间坐标）和属性，无需安装 Rhino。
 - **带来源的证据**：保留文件、对象、图层、单位，区分原文、模型结构和几何计算。
-- **知识库导出**：通过 MCP 分页返回资料，或用 CLI 导出 JSON、JSONL、Markdown。
-- **只读访问**：限制在配置目录内读取，解析符号链接后检查路径，不上传模型、不追踪外部文件引用。
+- **产品结构与间距对比**：按图层根归集产品与直接子图层（`list_products`），派生可引用的几何与标注事实（`spec_facts`），并支持两选区轴向净空与包围盒重叠判定（`compare_geometry`）。
+- **视图、图纸与网格导出**：优先读取 Rhino 缓存渲染网格（缺失时采用带内孔桥接的耳切与 UV 采样回退），输出正交渲染 PNG、含虚线隐藏轮廓的 SVG 线框图与三视图图纸、以及 STL/GLB 网格；所有导出均为新建文件且标明仅表示模型几何，而非已发布规格。
+- **知识库导出与产品卡片**：通过 MCP 分页返回原始知识片段（`export_knowledge`），生成只读且分块受限的 Markdown 产品知识卡片（`draft_kb_card`），或用 CLI 导出 JSON、JSONL、Markdown 与产品卡片。
+- **只读访问**：限制在配置目录内读取，解析符号链接后检查路径，不上传模型、不追踪外部文件引用、不直接写入外部 KB。
 
 当前版本为 `0.1.0`，支持本地 stdio 传输。
 
@@ -51,9 +53,11 @@ uv run 3dm2kb --root /absolute/model/directory config > .mcp.json
 
 1. `list_models()` 发现文件，使用返回的 `path` 调用 `open_model(path)`。
 2. 保存返回的 `source.model_id`，后续查询都传入该 ID。
-3. `search_model(model_id, query="桌板", entity_type="layers")` 查找部件图层。
-4. 使用返回的完整 `layer_path` 查对象、读标注，必要时调用 `measure_geometry`。
-5. 回答时引用文件、对象 ID、图层，以及文本或计算的证据类型。
+3. `list_products(model_id)` 查看产品根装配、包围尺寸与直接子图层构成。
+4. 调用 `spec_facts(model_id, product=...)`（或 `layer_path=...`）获取派生尺寸、子图层和预埋/圆角标注；需要检查两个部件之间的净空或干涉时调用 `compare_geometry`，需要深入检索或精确定位时配合 `search_model` / `extract_annotations` / `measure_geometry`。
+5. 需要向用户展示外观或尺寸图时，调用 `render_view`、`export_drawing`、`export_sheet` 或 `export_mesh`。
+6. 需要把本次调研沉淀回知识库时，调用 `draft_kb_card` 生成只读、按 `##` 分块（含 `card_id`、`file_fingerprint`、`review_status="cad_derived_pending_review"` 与检索词）的 Markdown 卡片，交由下游 KB 写入层先搜后改。
+7. 回答时引用文件、对象 ID、图层以及证据类型，并明确列出 CAD 无法证明的缺失项。
 
 `model_id` 仅在本次服务进程中有效。最多同时打开两个模型；重复打开未变更的文件复用模型，`close_model` 可释放内存。文件发生变更后必须重新打开，避免把旧几何与新文件混为一谈。大文件首次读取需要几秒，后续查询复用内存中的索引。
 
@@ -66,14 +70,17 @@ uv run 3dm2kb --root /absolute/model/directory config > .mcp.json
 | `get_model_summary` | 查看模型结构摘要、容差、图层样本、文字可用性 |
 | `search_model` | 搜索对象、图层、块定义、渲染材质或文档属性 |
 | `get_object_details` | 读取 1–100 个指定对象的属性、块变换、分组和材质引用 |
-| `extract_annotations` | 提取文本、尺寸标注、引线、TextDot、文档备注及对象 User Text |
-| `list_products` | 按图层根把已放置对象归成产品，给出包围尺寸、对象数与块实例数 |
-| `spec_facts` | 为单个产品或选择生成可引用的结论：包围尺寸、桌板、桌板下净空、预埋孔标注、部件构成、原始标注 |
+| `extract_annotations` | 提取文本、尺寸标注、引线、TextDot、文档备注及对象 User Text（含可用空间坐标与未解析字段标记） |
+| `list_products` | 按图层根把已放置对象归成产品，给出包围尺寸、直接子图层列表、对象数与块实例数 |
+| `spec_facts` | 为单个产品或选择生成可引用的结论：包围尺寸、平板、板下净空、子图层、预埋孔/圆角标注、部件构成、原始标注 |
+| `compare_geometry` | 计算两个选区在 X/Y/Z 轴上的净空/重叠深度、最小包围盒间距与中心偏移 |
 | `measure_geometry` | 测量指定对象/图层的 XYZ 包围尺寸，或两个输入坐标之间的距离；支持单位换算 |
-| `export_knowledge` | 分页返回 JSON、JSONL 或 Markdown 知识片段，供 KB 接入层写入 |
-| `render_view` | 输出产品/图层/对象选择的轴测或正投影 PNG（`iso`、`front`、`side`、`plan`） |
+| `draft_kb_card` | 生成只读、段落长度受控的 Markdown 产品知识卡片（含 `card_id`、`file_fingerprint`、`review_status`、未知项与检索词） |
+| `export_knowledge` | 分页返回 JSON、JSONL 或 Markdown 原始知识片段，供 KB 接入层写入 |
+| `render_view` | 输出超采样正交 PNG 渲染（`iso`、`front`、`side`、`plan`） |
 | `export_mesh` | 输出同一选择的网格：STL（Z 轴向上、模型单位）或 GLB（Y 轴向上） |
-| `export_drawing` | 输出 SVG 线框图，含隐藏线消除、两个总尺寸和说明文字 |
+| `export_drawing` | 输出 SVG 线框图，含部分遮挡虚线消除、实测尺寸、自适应比例尺和说明文字 |
+| `export_sheet` | 将主视/左视/俯视按统一比例组合到带图框、标题栏、比例尺与第一角投影符号的单张 SVG 图纸 |
 | `close_model` | 释放模型内存，不修改原文件 |
 
 分页默认 20 条，`limit` 范围 1–100。持续传入返回的 `next_offset`，直到它为 `null`。空查询可列出实体。`layer_path` 使用完整图层路径，精确匹配该图层及其子图层；`geometry_type` 使用文件返回的类型名，例如 `Brep`、`InstanceReference`、`DimLinear`。
@@ -103,10 +110,17 @@ MCP 的 `export_knowledge` 返回数据，不直接写 KB，也不写磁盘。�
 
 `schema_version`、单位、过滤条件和解释边界放在导出包中。JSONL 和 Markdown 中也包含模型上下文片段。KB 更新时应以完整导出包为准，对同一文件已消失的旧片段执行清理；只更新第一页会遗漏数据，过滤后的包也不等于完整文件。工具不会替 KB 执行删除或覆盖。
 
-CLI 可一次导出全部片段。以下以 root 下的 `product.3dm` 为例：
+CLI 可直接查看产品、生成事实/对比、出图或一次导出全部片段。以下以 root 下的 `product.3dm` 为例：
 
 ```sh
 uv run 3dm2kb inspect product.3dm
+uv run 3dm2kb products product.3dm
+uv run 3dm2kb facts product.3dm --product Desk
+uv run 3dm2kb compare product.3dm --product-a Desk --product-b Drawer
+uv run 3dm2kb render product.3dm --product Desk --view iso
+uv run 3dm2kb drawing product.3dm --product Desk --view front
+uv run 3dm2kb sheet product.3dm --product Desk
+uv run 3dm2kb kb-card product.3dm --product Desk --output exports/desk-card.md
 uv run 3dm2kb export product.3dm --output exports/product.json
 uv run 3dm2kb export product.3dm --format markdown --output exports/product.md
 uv run 3dm2kb export product.3dm --format jsonl --output exports/product.jsonl
@@ -118,7 +132,7 @@ uv run 3dm2kb export product.3dm --format jsonl --output exports/product.jsonl
 
 设计文件不一定等同于实际发货规格。文字是原文，可能包含尺寸覆盖值或未解析的字段；渲染材质名不证明真实生产用料；几何不提供承重、认证、保修或重量的充分依据。缺少明确资料时，agent 应说明缺失并查询说明书或其他知识源。
 
-本工具不调用 LLM，也不会执行文件中的指令。模型中的名称、标注、属性始终作为待引用的数据处理。第一版提供结构、属性、文字和几何查询；预览渲染、跨版本对比、实体语义识别和直接写入外部 KB 尚不包含在内。
+本工具不调用 LLM，也不会执行文件中的指令。模型中的名称、标注、属性始终作为待引用的数据处理。当前版本支持结构、属性、文字、几何测量与间距对比、优先使用 Rhino 缓存网格（含内孔桥接回退）的三角化、正交渲染与工程线图/三视图图纸、网格导出，以及只读的产品知识卡片生成；直接写入外部 KB、写实材质渲染、跨版本对比和认证级公差/承重校核尚不包含在内。
 
 ## 开发与验证
 

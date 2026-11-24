@@ -8,12 +8,12 @@ A local [Model Context Protocol](https://modelcontextprotocol.io/) server for Rh
 
 ## Features
 
-- **Local MCP server**: fourteen tools, workflow resources, and a product-question prompt over stdio.
-- **CAD search**: inspect objects, layers, block definitions, annotations, and properties without Rhino.
+- **Local MCP server**: seventeen tools, workflow resources, and a product-question prompt over stdio.
+- **CAD search**: inspect objects, layers, block definitions, annotations (with locations where present), and properties without Rhino.
 - **Traceable evidence**: retain file, object, layer, and unit references; distinguish source text, model structure, and geometry calculations.
-- **Knowledge export**: retrieve paginated chunks through MCP or export JSON, JSONL, and Markdown with the CLI.
-- **Products and facts**: group placed objects into layer-root assemblies, then derive citable facts (envelope, panel, clearance, insert callouts) with provenance instead of leaving the agent to reason over raw bounds.
-- **Images and drawings**: tessellate placed geometry to PNG renders, SVG line drawings, and STL/GLB meshes; every export is a new file and states that it shows model geometry, not a released specification.
+- **Knowledge export & KB cards**: retrieve paginated raw chunks (`export_knowledge`), draft bounded read-only Markdown product cards (`draft_kb_card`), or export JSON, JSONL, Markdown, and cards with the CLI.
+- **Products, facts & clearance**: group placed objects into layer-root assemblies with immediate sublayers (`list_products`), derive citable facts (`spec_facts`), and check per-axis clearance or overlap between two selections (`compare_geometry`).
+- **Images, drawings & sheets**: use cached Rhino meshes (or hole-bridging earcut + UV fallback) to write orthographic PNG renders, SVG line drawings with partial hidden-line splitting, multi-view sheets, and STL/GLB meshes; every export is a new file and states that it depicts model geometry, not a released specification.
 - **Read-only access**: restrict reads to a configured root, enforce paths after resolving symlinks, and leave source CAD untouched. No model uploads or external file reference traversal.
 
 Current version: `0.1.0`. Transport: local stdio.
@@ -57,9 +57,11 @@ The server exposes startup instructions, the `threedm://guide` resource, the `th
 
 1. Call `list_models()` and pass a returned `path` to `open_model(path)`.
 2. Retain `source.model_id` for subsequent calls.
-3. Find relevant layers with `search_model(model_id, query="tabletop", entity_type="layers")`. Use terms found in your file.
-4. Use the returned full `layer_path` to inspect objects and annotations. Call `measure_geometry` when a calculation is needed.
-5. Cite the file, object ID, layer, and evidence type in the answer.
+3. Call `list_products(model_id)` to see layer-root assemblies, envelopes, and immediate sublayer breakdowns.
+4. Call `spec_facts(model_id, product=...)` (or `layer_path=...`) to gather derived geometry facts, sublayers, and declared callouts; use `compare_geometry` when checking spacing or overlap between two parts/assemblies, and `search_model` / `extract_annotations` / `measure_geometry` for deeper evidence.
+5. Call `render_view`, `export_drawing`, `export_sheet`, or `export_mesh` when visual illustrations or multi-view drawings help answer a customer question.
+6. Call `draft_kb_card` (read-only, bounded sections with `card_id`, `file_fingerprint`, `review_status="cad_derived_pending_review"`, and retrieval keywords) to hand findings to a downstream KB layer without writing to disk.
+7. Cite the file, object ID, layer, and evidence type in every answer, and explicitly state CAD unknowns.
 
 Model IDs are valid only for the current server process. Up to two models can remain open. Reopening an unchanged file reuses the loaded model; `close_model` releases its memory. Reopen a file after it changes to avoid mixing stale geometry with current file data. The first read of a large file can take several seconds; later queries reuse its in-memory index.
 
@@ -72,14 +74,17 @@ Model IDs are valid only for the current server process. Up to two models can re
 | `get_model_summary` | Read structure, tolerances, sample layers, and text availability |
 | `search_model` | Search objects, layers, block definitions, render materials, or document properties |
 | `get_object_details` | Inspect 1–100 object IDs, including properties, block transforms, groups, and material references |
-| `extract_annotations` | Extract text, dimensions, leaders, TextDots, document notes, and object User Text |
-| `list_products` | Group placed objects into layer-root assemblies with envelopes, object counts, and block instance counts |
-| `spec_facts` | Derive citable facts for one product or selection: envelope, panel, clearance below the panel, insert callouts, components, verbatim callouts |
+| `extract_annotations` | Extract text, dimensions, leaders, TextDots, document notes, and object User Text, with spatial locations where available |
+| `list_products` | Group placed objects into layer-root assemblies with envelopes, immediate sublayers, object counts, and block instance counts |
+| `spec_facts` | Derive citable facts for one product or selection: envelope, panel, clearance below the panel, sublayers, insert/radius callouts, components, verbatim callouts |
+| `compare_geometry` | Compare per-axis clearance, minimum AABB distance, center offset, and AABB overlap between two selections |
 | `measure_geometry` | Compute XYZ bounds for selected objects or layers, or distance between two input coordinates, with unit conversion |
-| `export_knowledge` | Return paginated JSON, JSONL, or Markdown knowledge chunks for a KB ingestion layer |
-| `render_view` | Write an orthographic PNG (`iso`, `front`, `side`, `plan`) of a product, layer, or object selection |
+| `draft_kb_card` | Prepare a read-only, section-bounded Markdown KB card (`card_id`, `file_fingerprint`, `review_status`, unknowns, keywords) |
+| `export_knowledge` | Return paginated JSON, JSONL, or Markdown raw knowledge chunks for a KB ingestion layer |
+| `render_view` | Write a supersampled orthographic PNG (`iso`, `front`, `side`, `plan`) of a product, layer, or object selection |
 | `export_mesh` | Write an STL (Z-up, model units) or GLB (Y-up) mesh of the same selections |
-| `export_drawing` | Write an SVG line drawing with hidden-line removal, two overall dimensions, and a caption |
+| `export_drawing` | Write an SVG line drawing with hidden-line removal, dimensions, adaptive scale bar, and caption |
+| `export_sheet` | Write a single-scale multi-view SVG sheet (`front`, `side`, `plan`) with frame, title block, scale bar, and first-angle symbol |
 | `close_model` | Release a loaded model without modifying the source file |
 
 Paginated responses default to 20 items; `limit` accepts 1–100. Continue with the returned `next_offset` until it is `null`. Empty queries list entities. A full `layer_path` matches that layer and its descendants. Use geometry type names returned by the file, such as `Brep`, `InstanceReference`, or `DimLinear`.
@@ -111,10 +116,17 @@ Each chunk preserves:
 
 Export packages retain `schema_version`, units, filters, and interpretation warnings. JSONL and Markdown also include model-context chunks. For KB updates, use the complete export and remove stale chunks for that file in your ingestion layer. The first page alone is incomplete, and a filtered export does not represent the entire file. The tool does not delete or overwrite KB records.
 
-The CLI can export all chunks in one operation. For a file named `product.3dm` under the root:
+The CLI can inspect products, derive facts, compare clearances, export visuals/sheets, draft KB cards, and export all chunks in one operation. For a file named `product.3dm` under the root:
 
 ```sh
 uv run 3dm2kb inspect product.3dm
+uv run 3dm2kb products product.3dm
+uv run 3dm2kb facts product.3dm --product Desk
+uv run 3dm2kb compare product.3dm --product-a Desk --product-b Drawer
+uv run 3dm2kb render product.3dm --product Desk --view iso
+uv run 3dm2kb drawing product.3dm --product Desk --view front
+uv run 3dm2kb sheet product.3dm --product Desk
+uv run 3dm2kb kb-card product.3dm --product Desk --output exports/desk-card.md
 uv run 3dm2kb export product.3dm --output exports/product.json
 uv run 3dm2kb export product.3dm --format markdown --output exports/product.md
 uv run 3dm2kb export product.3dm --format jsonl --output exports/product.jsonl
@@ -126,7 +138,7 @@ Use `--query` and `--layer-path` to narrow the export, `--visible-only` to exclu
 
 Design files may differ from shipped products. Text is preserved as stored and may contain dimension overrides or unresolved fields. Render-material names do not verify production materials. Geometry alone cannot establish load ratings, certifications, warranties, or weight. When evidence is missing, agents should say so and consult manuals or other knowledge sources.
 
-3dm2kb does not call an LLM or execute instructions found in a model. Names, annotations, and properties are treated as source data to cite. This version supports structure, properties, text, and geometry queries. Preview rendering, cross-version comparison, semantic part recognition, and direct writes to external knowledge bases are outside its current scope.
+3dm2kb does not call an LLM or execute instructions found in a model. Names, annotations, and properties are treated as source data to cite. This version supports structure, properties, text, geometry bounds/comparison, cached Rhino meshes with planar hole-bridging fallback, orthographic renders/drawings/multi-view sheets, mesh exports, and read-only KB draft cards. Direct writes to external knowledge bases, photorealistic material rendering, cross-version diffing, and certified engineering tolerances or load ratings are outside its scope.
 
 ## Development
 
