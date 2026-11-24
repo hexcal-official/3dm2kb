@@ -26,7 +26,7 @@ PALETTE = [(96, 118, 145), (198, 121, 74), (72, 148, 138), (134, 110, 166),
            (186, 94, 90), (150, 150, 92), (104, 140, 96), (168, 128, 158)]
 
 CAPTION = ("{name} - orthographic {view} - model geometry, not a verified "
-          "specification - {units}")
+           "specification - {units}")
 
 
 def _unit(vector: tuple[float, float, float]) -> tuple[float, float, float]:
@@ -66,12 +66,7 @@ FONT_CANDIDATES = ("/System/Library/Fonts/Hiragino Sans GB.ttc",
 
 
 def _caption_font(size: int, text: str):
-    """Pick a font that can actually draw the caption.
-
-    The default bitmap font has no CJK glyphs, so a picklist name would come out
-    as a row of boxes; where no CJK font is installed the caption is left off
-    rather than rendered as noise.
-    """
+    """Pick a font that can actually draw the caption."""
     from PIL import ImageFont
 
     font = ImageFont.load_default(size=size)
@@ -107,7 +102,8 @@ def render_png(model: Model, *, object_ids: list[str] | None = None,
                azimuth: float | None = None, elevation: float | None = None,
                curve_samples: int = 8, uv_steps: int = 4, out_dir: Path,
                background: int = 248, clip: dict | None = None,
-               hide_objects: list[str] | None = None) -> dict:
+               hide_objects: list[str] | None = None,
+               supersample: int = 2) -> dict:
     import numpy as np
     from PIL import Image, ImageDraw
 
@@ -115,34 +111,22 @@ def render_png(model: Model, *, object_ids: list[str] | None = None,
         raise ValueError("width and height must be between 200 and 4000 pixels.")
     if not 0 <= background <= 255:
         raise ValueError("background must be a grey level between 0 and 255.")
+    if not 1 <= supersample <= 2:
+        raise ValueError("supersample must be 1 or 2.")
 
     if product is not None:
         from .products import resolve
         selection = resolve(model, product=product)
         layer_path = selection["layer_path"]
     mesh = triangles(model, object_ids=object_ids, layer_path=layer_path,
-                     curve_samples=curve_samples, uv_steps=uv_steps)
+                     curve_samples=curve_samples, uv_steps=uv_steps,
+                     hide_objects=hide_objects)
     count = mesh["triangle_count"]
     if not count:
         raise ValueError("Selection produced no triangles; nothing to render.")
 
     order = camera(view, azimuth, elevation)
     xyz = np.frombuffer(mesh["xyz"], dtype=np.float32).reshape(-1, 3, 3).astype(np.float64)
-    right, up, direction = order["right"], order["up"], order["direction"]
-    u = xyz @ np.array(right)
-    v = xyz @ np.array(up)
-    # `direction` points from the object toward the camera; larger depth is nearer.
-    depth = xyz @ np.array(direction)
-
-    margin = 0.06
-    span_u, span_v = float(u.max() - u.min()), float(v.max() - v.min())
-    if span_u <= 0 and span_v <= 0:
-        raise ValueError("Selection has no visible extent from this view.")
-    scale = min(width * (1 - 2 * margin) / max(span_u, 1e-9),
-                height * (1 - 2 * margin) / max(span_v, 1e-9))
-    px = (u - (u.max() + u.min()) / 2) * scale + width / 2
-    # Image rows grow downward while `up` grows upward, so the vertical axis flips.
-    py = height / 2 - (v - (v.max() + v.min()) / 2) * scale
 
     groups = []
     palette_for = {}
@@ -158,12 +142,6 @@ def render_png(model: Model, *, object_ids: list[str] | None = None,
         face_color[entry["first_triangle"]:entry["first_triangle"]
                    + entry["triangle_count"]] = color
 
-    hidden = set(hide_objects or [])
-    keep_mask = np.ones(count, dtype=bool)
-    for entry in groups:
-        if entry["object_id"] in hidden:
-            keep_mask[entry["first_triangle"]:entry["first_triangle"]
-                      + entry["triangle_count"]] = False
     if clip is not None:
         for key in ("min", "max"):
             if key not in clip or len(clip[key]) != 3:
@@ -172,13 +150,28 @@ def render_png(model: Model, *, object_ids: list[str] | None = None,
         high = np.array(clip["max"], dtype=np.float64)
         if np.any(low > high):
             raise ValueError("clip min must not exceed clip max on any axis.")
-        keep_mask &= np.all((xyz >= low) & (xyz <= high), axis=2).all(axis=1)
-    if not keep_mask.all():
+        keep_mask = np.all((xyz >= low) & (xyz <= high), axis=2).all(axis=1)
         if not keep_mask.any():
             raise ValueError("clip and hide_objects removed all geometry; nothing to render.")
-        xyz, px, py, depth = xyz[keep_mask], px[keep_mask], py[keep_mask], depth[keep_mask]
+        xyz = xyz[keep_mask]
         face_color = face_color[keep_mask]
         count = int(keep_mask.sum())
+
+    # Frame after clip/hide_objects so the remaining geometry fills the viewport.
+    right, up, direction = order["right"], order["up"], order["direction"]
+    u = xyz @ np.array(right)
+    v = xyz @ np.array(up)
+    depth = xyz @ np.array(direction)
+
+    rw, rh = width * supersample, height * supersample
+    margin = 0.06
+    span_u, span_v = float(u.max() - u.min()), float(v.max() - v.min())
+    if span_u <= 0 and span_v <= 0:
+        raise ValueError("Selection has no visible extent from this view.")
+    scale = min(rw * (1 - 2 * margin) / max(span_u, 1e-9),
+                rh * (1 - 2 * margin) / max(span_v, 1e-9))
+    px = (u - (u.max() + u.min()) / 2) * scale + rw / 2
+    py = rh / 2 - (v - (v.max() + v.min()) / 2) * scale
 
     normal = np.cross(xyz[:, 1] - xyz[:, 0], xyz[:, 2] - xyz[:, 0])
     lengths = np.linalg.norm(normal, axis=1)
@@ -190,22 +183,23 @@ def render_png(model: Model, *, object_ids: list[str] | None = None,
              + 0.2 * np.abs(normal @ light_b))
     rgb = np.clip(face_color * shade[:, None] * 255.0, 0, 255).astype(np.uint8)
 
-    image = np.full((height, width, 3), background, dtype=np.uint8)
-    zbuffer = np.full((height, width), -np.inf)
+    image = np.full((rh, rw, 3), background, dtype=np.uint8)
+    zbuffer = np.full((rh, rw), -np.inf)
 
-    # Keep triangles that cover at least half a pixel; dense tessellation is invisible anyway.
     area = (np.abs((px[:, 1] - px[:, 0]) * (py[:, 2] - py[:, 0])
                    - (px[:, 2] - px[:, 0]) * (py[:, 1] - py[:, 0])) / 2.0)
-    keep = np.nonzero(area >= 0.5)[0]
+    lo_xs = np.maximum(np.floor(px.min(axis=1)).astype(np.int64), 0)
+    hi_xs = np.minimum(np.ceil(px.max(axis=1)).astype(np.int64), rw - 1)
+    lo_ys = np.maximum(np.floor(py.min(axis=1)).astype(np.int64), 0)
+    hi_ys = np.minimum(np.ceil(py.max(axis=1)).astype(np.int64), rh - 1)
+    keep = np.nonzero((area >= 0.5) & (lo_xs <= hi_xs) & (lo_ys <= hi_ys))[0]
     for index in keep:
         x0, x1, x2 = px[index]
         y0, y1, y2 = py[index]
-        lo_x = max(int(math.floor(min(x0, x1, x2))), 0)
-        hi_x = min(int(math.ceil(max(x0, x1, x2))), width - 1)
-        lo_y = max(int(math.floor(min(y0, y1, y2))), 0)
-        hi_y = min(int(math.ceil(max(y0, y1, y2))), height - 1)
-        if lo_x > hi_x or lo_y > hi_y:
-            continue
+        lo_x = int(lo_xs[index])
+        hi_x = int(hi_xs[index])
+        lo_y = int(lo_ys[index])
+        hi_y = int(hi_ys[index])
         denominator = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
         if abs(denominator) < 1e-12:
             continue
@@ -227,6 +221,8 @@ def render_png(model: Model, *, object_ids: list[str] | None = None,
         patch[closer] = rgb[index]
 
     picture = Image.fromarray(image, mode="RGB")
+    if supersample > 1:
+        picture = picture.resize((width, height), Image.Resampling.BOX)
     draw = ImageDraw.Draw(picture)
     name = product or layer_path or "selection"
     size = max(14, min(width, height) // 45)
@@ -248,14 +244,23 @@ def render_png(model: Model, *, object_ids: list[str] | None = None,
         row["object_count"] += 1
         row["triangle_count"] += entry["triangle_count"]
 
+    if clip is not None:
+        arr_xyz = xyz.reshape(-1, 3)
+        bbox = {
+            "min": [round(float(val), 3) for val in arr_xyz.min(axis=0).tolist()],
+            "max": [round(float(val), 3) for val in arr_xyz.max(axis=0).tolist()],
+        }
+    else:
+        bbox = mesh["bbox"]
+
     output = target.relative_to(model.path.parent) if target.is_relative_to(
         model.path.parent) else target
     return {"output": output.as_posix(), "bytes": target.stat().st_size, "view": order,
             "width": width, "height": height, "triangle_count": count,
             "rendered_triangles": int(len(keep)), "units": mesh["units"],
-            "bbox": mesh["bbox"], "groups": list(by_root.values()),
+            "bbox": bbox, "groups": list(by_root.values()),
             "group_count": len(by_root),
             "method": "orthographic_z_buffer_rasterization",
             "caveats": list(mesh["caveats"]),
             "note": "Flat colors identify groups; they are not materials or finishes. "
-                    "Holes may be filled and curved faces look faceted."}
+                    "Depicts model geometry, not a verified specification."}

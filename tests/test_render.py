@@ -71,3 +71,18 @@ def test_plan_view_is_exactly_vertical():
     assert tuple(round(v, 6) for v in order["direction"]) == (0.0, 0.0, 1.0)
     assert tuple(round(v, 6) for v in order["right"]) == (1.0, 0.0, 0.0)
     assert tuple(round(v, 6) for v in order["up"]) == (0.0, 1.0, 0.0)
+
+
+def test_render_reframes_after_clip_hide_prefix_and_supersample(cad, tmp_path):
+    store, model = _open(cad)
+    out = store.export_dir()
+    for ss in (1, 2):
+        res = render_png(
+            model, layer_path="产品", view="iso", width=400, height=300,
+            out_dir=out, hide_objects=[cad["placed_id"][:8]],
+            clip={"min": [-1, -1, -1], "max": [11, 21, 31]}, supersample=ss,
+        )
+        assert _size(tmp_path / res["output"]) == (400, 300)
+        assert res["bbox"]["max"] == pytest.approx([10, 20, 30], abs=0.1)
+    with pytest.raises(ValueError, match="Unknown object id"):
+        render_png(model, layer_path="产品", out_dir=out, hide_objects=["deadbeef"])

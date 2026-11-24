@@ -92,3 +92,82 @@ def test_detail_dimensions_read_the_footprint_and_the_panel():
     # A footprint as wide as the part itself says nothing; it must not be drawn.
     tri_u = np.where(tri_u > 0, 1000.0, 0.0)
     assert _detail_dimensions(tri_u, tri_v, objects, 1000.0, 500.0)["span"] is None
+
+
+def test_clip_and_hide_objects_together_and_prefix_match(cad, tmp_path):
+    store, model = _open(cad)
+    result = write_drawing(
+        model, layer_path="产品", view="front", width=600, height=500,
+        out_dir=store.export_dir(),
+        clip={"min": [-100, -100, -100], "max": [200, 300, 500]},
+        hide_objects=[cad["direct_id"][:8]],
+    )
+    assert result["triangle_count"] > 0
+    assert result["derived_dimensions"]["dimension_source"] == "clipped_view_geometry"
+    root = _root(tmp_path / result["output"])
+    assert (int(root.get("width")), int(root.get("height"))) == (600, 500)
+
+
+def test_dimension_text_visible_extension_lines_and_xml_escaping(tmp_path):
+    import rhino3dm as r
+
+    model = r.File3dm()
+    model.Settings.ModelUnitSystem = r.UnitSystem.Millimeters
+    layer = r.Layer()
+    layer.Name = "A & B"
+    idx = model.Layers.Add(layer)
+    attrs = r.ObjectAttributes()
+    attrs.LayerIndex = idx
+    box = r.Brep.CreateFromBoundingBox(r.BoundingBox(r.Point3d(0, 0, 0), r.Point3d(100, 50, 30)))
+    model.Objects.AddBrep(box, attrs)
+    path = tmp_path / "amp.3dm"
+    assert model.Write(str(path), 8)
+
+    store = ModelStore(tmp_path)
+    loaded = store.get(store.open(path.name)["source"]["model_id"])
+    result = write_drawing(loaded, layer_path="A & B", view="front", width=800, height=600,
+                           out_dir=store.export_dir())
+    root = _root(tmp_path / result["output"])
+    dim_group = [g for g in root.findall(f"{SVG}g") if g.get("stroke") == "#2f6bb3"][0]
+    dim_texts = dim_group.findall(f"{SVG}text")
+    assert dim_texts
+    for t in dim_texts:
+        assert (t.get("fill") or "").startswith("#")
+    # Vertical dimension line sits at min x among vertical lines; its extension lines point right.
+    lines = [(float(ln.get("x1")), float(ln.get("y1")), float(ln.get("x2")), float(ln.get("y2")))
+             for ln in dim_group.findall(f"{SVG}line")]
+    vert_dim = min((ln for ln in lines if abs(ln[0] - ln[2]) < 1e-3 and abs(ln[3] - ln[1]) > 20),
+                   key=lambda ln: ln[0])
+    x_dim = vert_dim[0]
+    horiz_exts = [ln for ln in lines if abs(ln[1] - ln[3]) < 1e-3 and abs(ln[1] - vert_dim[1]) < 1e-3]
+    assert horiz_exts and any(max(ln[0], ln[2]) > x_dim + 10 for ln in horiz_exts)
+
+
+def test_partial_occlusion_splits_hidden_lines(tmp_path):
+    import rhino3dm as r
+
+    model = r.File3dm()
+    model.Settings.ModelUnitSystem = r.UnitSystem.Millimeters
+    layer = r.Layer()
+    layer.Name = "产品"
+    idx = model.Layers.Add(layer)
+    attrs = r.ObjectAttributes()
+    attrs.LayerIndex = idx
+    # Front view looks along (0, -1, 0), so smaller Y is nearer the camera.
+    front_plate = r.Brep.CreateFromBoundingBox(r.BoundingBox(r.Point3d(40, 0, 0), r.Point3d(80, 10, 100)))
+    back_bar = r.Brep.CreateFromBoundingBox(r.BoundingBox(r.Point3d(0, 20, 30), r.Point3d(120, 30, 70)))
+    model.Objects.AddBrep(front_plate, attrs)
+    model.Objects.AddBrep(back_bar, attrs)
+    path = tmp_path / "occlude.3dm"
+    assert model.Write(str(path), 8)
+
+    store = ModelStore(tmp_path)
+    loaded = store.get(store.open(path.name)["source"]["model_id"])
+    result = write_drawing(loaded, layer_path="产品", view="front", width=800, height=600,
+                           out_dir=store.export_dir(), show_hidden=True)
+    assert result["chain_count"] >= 1
+    assert result["hidden_chain_count"] >= 1
+    root = _root(tmp_path / result["output"])
+    hidden_paths = [p.get("d", "") for p in root.iter(f"{SVG}path")
+                    if "hidden" in (p.get("class") or "")]
+    assert any(hidden_paths)
